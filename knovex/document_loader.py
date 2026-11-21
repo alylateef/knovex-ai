@@ -10,15 +10,29 @@ settings = get_settings()
 
 def _is_section_heading(text: str) -> bool:
     """
-    Heuristic: a paragraph is a section heading when it is short and
-    either starts with a digit (numbered section) or is written in ALL CAPS.
-    Keeps false-positive rate low; misses are harmless (breadcrumb stays
-    as the previous heading).
+    Heuristic: a paragraph is a section heading when it is short (3-100 chars)
+    and either starts with a digit/section number or is written in ALL CAPS.
+    Filters out boilerplate legalese, disclaimers, and warnings that are capitalized.
     """
     stripped = text.strip()
-    if not stripped or len(stripped) > 120:
+    if not stripped or len(stripped) > 100 or len(stripped) < 3:
         return False
-    return stripped[0].isdigit() or stripped.isupper()
+
+    lower_s = stripped.lower()
+    # Reject common non-heading boilerplate that appears in uppercase
+    if any(p in lower_s for p in ("confidential", "all rights reserved", "do not distribute", "disclaimer", "warning:", "note:")):
+        return False
+
+    # True for numbered sections like "1. Introduction" or "2.3 Leave Policy"
+    if stripped[0].isdigit() and (" " in stripped or "." in stripped):
+        return True
+
+    # True for short ALL CAPS phrases with at least 4 letters like "LEAVE POLICY"
+    letters = [c for c in stripped if c.isalpha()]
+    if len(letters) >= 4 and stripped.isupper():
+        return True
+
+    return False
 
 
 def _build_breadcrumb(filename: str, heading: str = "") -> str:
@@ -26,6 +40,67 @@ def _build_breadcrumb(filename: str, heading: str = "") -> str:
     if heading:
         return f"[{filename} > {heading}]"
     return f"[{filename}]"
+
+
+def _chunk_text_with_breadcrumb(
+    text: str,
+    text_splitter: RecursiveCharacterTextSplitter,
+    breadcrumb: str,
+    page_num: int,
+    is_table: bool = False,
+) -> List[Document]:
+    """
+    Splits text into chunks and guarantees EVERY chunk carries its contextual breadcrumb prefix.
+    Prevents later chunks on a page from losing document and section context in BM25/Dense search.
+    """
+    clean_text = text.strip()
+    if not clean_text:
+        return []
+
+    raw_chunks = text_splitter.split_text(clean_text)
+    docs: List[Document] = []
+    for c in raw_chunks:
+        c_stripped = c.strip()
+        if not c_stripped:
+            continue
+        content = f"{breadcrumb}\n\n{c_stripped}" if breadcrumb else c_stripped
+        meta = {"page": page_num}
+        if is_table:
+            meta["is_table"] = True
+        docs.append(Document(page_content=content, metadata=meta))
+    return docs
+
+
+def _extract_markdown_blocks(text: str) -> List[dict]:
+    """
+    Parses Markdown text into atomic blocks: tables (preserved intact) and prose paragraphs.
+    Prevents Markdown tables from being sliced mid-table across chunk boundaries without headers.
+    """
+    lines = text.split("\n")
+    blocks = []
+    current_table_lines = []
+    current_prose_lines = []
+
+    for line in lines:
+        stripped = line.strip()
+        is_table_row = stripped.startswith("|") and stripped.endswith("|") and "|" in stripped[1:-1]
+        if is_table_row:
+            if current_prose_lines:
+                blocks.append({"kind": "prose", "text": "\n".join(current_prose_lines)})
+                current_prose_lines = []
+            current_table_lines.append(stripped)
+        else:
+            if current_table_lines:
+                blocks.append({"kind": "table", "text": "\n".join(current_table_lines)})
+                current_table_lines = []
+            current_prose_lines.append(line)
+
+    if current_table_lines:
+        blocks.append({"kind": "table", "text": "\n".join(current_table_lines)})
+    if current_prose_lines:
+        blocks.append({"kind": "prose", "text": "\n".join(current_prose_lines)})
+
+    return blocks
 
 
 def parse_and_chunk_document(
@@ -98,12 +173,7 @@ def parse_and_chunk_document(
                 prose_text = "".join(prose_parts).strip()
                 if prose_text:
                     breadcrumb = _build_breadcrumb(filename, f"Page {page_num}")
-                    prose_chunks = text_splitter.split_documents([
-                        Document(
-                            page_content=f"{breadcrumb}\n\n{prose_text}",
-                            metadata={"page": page_num},
-                        )
-                    ])
+                    prose_chunks = _chunk_text_with_breadcrumb(prose_text, text_splitter, breadcrumb, page_num)
                     all_split_docs.extend(prose_chunks)
 
             else:
@@ -111,12 +181,7 @@ def parse_and_chunk_document(
                 page_text = page.get_text().strip()
                 if page_text:
                     breadcrumb = _build_breadcrumb(filename, f"Page {page_num}")
-                    page_chunks = text_splitter.split_documents([
-                        Document(
-                            page_content=f"{breadcrumb}\n\n{page_text}",
-                            metadata={"page": page_num},
-                        )
-                    ])
+                    page_chunks = _chunk_text_with_breadcrumb(page_text, text_splitter, breadcrumb, page_num)
                     all_split_docs.extend(page_chunks)
 
         doc.close()
@@ -129,9 +194,21 @@ def parse_and_chunk_document(
         total_pages = 1
         breadcrumb = _build_breadcrumb(filename)
         for d in raw_docs:
-            if d.page_content.strip():
-                d.page_content = f"{breadcrumb}\n\n{d.page_content}"
-        all_split_docs = text_splitter.split_documents(raw_docs)
+            raw_content = d.page_content.strip()
+            if not raw_content:
+                continue
+            blocks = _extract_markdown_blocks(raw_content)
+            for b in blocks:
+                if b["kind"] == "table":
+                    # Keep markdown table atomic with breadcrumb and column headers intact
+                    table_content = f"{breadcrumb}\n\n{b['text']}" if breadcrumb else b['text']
+                    all_split_docs.append(Document(
+                        page_content=table_content,
+                        metadata={"page": 1, "is_table": True}
+                    ))
+                else:
+                    chunks = _chunk_text_with_breadcrumb(b["text"], text_splitter, breadcrumb, 1)
+                    all_split_docs.extend(chunks)
 
     elif file_ext == ".docx":
         import docx
@@ -250,12 +327,7 @@ def parse_and_chunk_document(
             heading = page_last_heading.get(p_num, "")
             breadcrumb = _build_breadcrumb(filename, heading)
             page_text = "\n\n".join(p_texts)
-            p_chunks = text_splitter.split_documents([
-                Document(
-                    page_content=f"{breadcrumb}\n\n{page_text}",
-                    metadata={"page": p_num},
-                )
-            ])
+            p_chunks = _chunk_text_with_breadcrumb(page_text, text_splitter, breadcrumb, p_num)
             all_split_docs.extend(p_chunks)
 
         total_pages = max(1, current_page)

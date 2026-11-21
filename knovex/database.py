@@ -29,12 +29,22 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 sync_connect_args = {"check_same_thread": False} if settings.DATABASE_SYNC_URL.startswith("sqlite") else {}
+sync_pool_kwargs = {}
+if not settings.DATABASE_SYNC_URL.startswith("sqlite"):
+    sync_pool_kwargs = {
+        "pool_size": 15,
+        "max_overflow": 20,
+        "pool_recycle": 1800,
+        "pool_timeout": 30,
+    }
+
 sync_engine = create_engine(
     settings.DATABASE_SYNC_URL,
     echo=False,
     future=True,
     pool_pre_ping=True,
     connect_args=sync_connect_args,
+    **sync_pool_kwargs,
 )
 
 SyncSessionLocal = sessionmaker(

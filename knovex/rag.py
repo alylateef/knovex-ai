@@ -333,8 +333,10 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
         try:
             query = state.get("search_query") or state.get("question", "")
             encoder = get_cross_encoder()
-            # Pass full chunk content so CrossEncoder scores the entire text accurately
-            pairs = [[query, doc.page_content] for doc in docs]
+            # Cap scoring query to 400 chars (~90 tokens) to ensure CrossEncoder devotes
+            # the remaining 400+ tokens of its 512-token max_length window to the document passage
+            scoring_query = query[:400] if len(query) > 400 else query
+            pairs = [[scoring_query, doc.page_content] for doc in docs]
             t0 = time.perf_counter()
             scores = encoder.predict(pairs, show_progress_bar=False)
             logger.info(f"CrossEncoder scored {len(pairs)} pairs in {time.perf_counter()-t0:.2f}s")
@@ -596,6 +598,9 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
 
 def get_chat_llm():
     """Initializes the configured LLM instance (Groq or xAI)."""
+    # Enforce minimum 2048 tokens to strictly prevent mid-sentence cutoffs and missing citations
+    max_tokens = max(2048, getattr(settings, "GROK_MAX_TOKENS", 2048))
+
     if settings.GROQ_API_KEY and settings.GROQ_API_KEY.strip() and not settings.GROQ_API_KEY.startswith("gsk-your"):
         try:
             from langchain_groq import ChatGroq
@@ -603,7 +608,7 @@ def get_chat_llm():
                 groq_api_key=settings.GROQ_API_KEY,
                 model_name=settings.GROQ_MODEL,
                 temperature=settings.GROK_TEMPERATURE,
-                max_tokens=settings.GROK_MAX_TOKENS,
+                max_tokens=max_tokens,
             )
         except Exception as e:
             logger.error(f"Failed to initialize ChatGroq: {e}")
@@ -615,7 +620,7 @@ def get_chat_llm():
                 xai_api_key=settings.XAI_API_KEY,
                 model=settings.GROK_MODEL,
                 temperature=settings.GROK_TEMPERATURE,
-                max_tokens=settings.GROK_MAX_TOKENS,
+                max_tokens=max_tokens,
             )
         except Exception as e:
             logger.error(f"Failed to initialize ChatXAI: {e}")

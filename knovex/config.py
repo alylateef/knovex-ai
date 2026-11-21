@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     XAI_API_KEY: Optional[str] = Field(default=None, alias="XAI_API_KEY")
     GROK_MODEL: str = "grok-2-latest"
     GROK_TEMPERATURE: float = 0.0
-    GROK_MAX_TOKENS: int = 512
+    GROK_MAX_TOKENS: int = 2048  # Increased from 512 to prevent mid-sentence answer/citation cutoffs
 
     # Storage & Document Ingestion
     UPLOAD_DIR: Path = Path("./data/uploads")

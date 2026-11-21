@@ -98,7 +98,7 @@ def run_ingestion_pipeline(document_id: str, tenant_id: str) -> bool:
                 str(uuid.uuid5(uuid.NAMESPACE_URL, f"{document_id}/{c.metadata['chunk_index']}"))
                 for c in chunks
             ]
-            batch_size = 128
+            batch_size = 64  # safe 64-chunk batches prevent CPU RAM spikes during embedding
             total_batches = (len(chunks) + batch_size - 1) // batch_size
             for b_idx in range(total_batches):
                 start = b_idx * batch_size
