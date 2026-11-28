@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     ENABLE_RERANKER: bool = True
     RERANKER_MODEL_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     RERANKER_TOP_K: int = 5
-    RETRIEVAL_CANDIDATE_LIMIT: int = 12
+    RETRIEVAL_CANDIDATE_LIMIT: int = 25
 
     # Primary LLM Configuration
     GROQ_API_KEY: Optional[str] = Field(default=None, alias="GROQ_API_KEY")

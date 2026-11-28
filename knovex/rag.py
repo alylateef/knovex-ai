@@ -4,8 +4,10 @@ Orchestrates Qdrant hybrid retrieval, CrossEncoder reranking,
 evidence evaluation, and streaming generation via LangGraph.
 """
 
+from collections import OrderedDict
 from functools import lru_cache
 import logging
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 from langchain_core.documents import Document
@@ -134,18 +136,8 @@ _ROMAN_URDU_MARKERS = {
     "paas", "baad", "pehle", "chahiye", "sakte", "sakti", "sakta", "kuchh",
 }
 
-# Bounded LRU cache for cross-lingual query normalization.
-# maxsize=4096 caps memory at ~4096 × ~200 bytes ≈ 800 KB worst-case.
-# When full, the least-recently-used entry is evicted automatically.
-_NORMALIZATION_CACHE: "OrderedDict[str, str]"
-
-
-def _init_normalization_cache() -> "OrderedDict[str, str]":
-    from collections import OrderedDict
-    return OrderedDict()
-
-
-_NORMALIZATION_CACHE = _init_normalization_cache()
+# Bounded LRU cache for cross-lingual query normalization (caps memory at ~4096 entries).
+_NORMALIZATION_CACHE: OrderedDict[str, str] = OrderedDict()
 _NORMALIZATION_CACHE_MAXSIZE = 4096
 
 
@@ -341,28 +333,14 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
             scores = encoder.predict(pairs, show_progress_bar=False)
             logger.info(f"CrossEncoder scored {len(pairs)} pairs in {time.perf_counter()-t0:.2f}s")
 
-            # Min-max normalise scores to [0, 1] within this batch.
-            # CrossEncoder ms-marco logits are extreme (-10 to +10), sigmoid maps
-            # them all to ~0 or ~1. Min-max keeps the relative spread meaningful.
-            # Edge case: when all scores are equal (single-topic corpus), span collapses
-            # to 0. We assign a uniform 0.5 score instead of dividing by zero or forcing
-            # 0.0 (which would mis-signal "irrelevant" for all chunks).
-            raw = [float(s) for s in scores]
-            lo, hi = min(raw), max(raw)
-            span = hi - lo
-
-            if span > 1e-6:
-                doc_scores = sorted(zip(docs, raw), key=lambda x: x[1], reverse=True)
-                for doc, score in doc_scores:
-                    doc.metadata["rerank_score"] = round((score - lo) / span, 4)
-                    top_docs.append(doc)
-            else:
-                # All chunks scored identically — preserve retrieval order, assign 0.5
-                # (a neutral score that passes evidence Gate B threshold of 0.10)
-                logger.debug("CrossEncoder scores are uniform (span<1e-6); preserving retrieval order.")
-                for doc in docs:
-                    doc.metadata["rerank_score"] = 0.5
-                    top_docs.append(doc)
+            # Calibrate raw CrossEncoder logits to absolute probabilities in (0, 1) via Sigmoid.
+            # Unlike batch min-max, sigmoid preserves absolute relevance so completely off-topic
+            # batches (logits < -4) score near 0.0 instead of falsely normalizing the best bad chunk to 1.0.
+            doc_scores = sorted(zip(docs, scores), key=lambda x: float(x[1]), reverse=True)
+            for doc, raw_score in doc_scores:
+                clamped = max(-20.0, min(20.0, float(raw_score)))
+                doc.metadata["rerank_score"] = round(1.0 / (1.0 + math.exp(-clamped)), 4)
+                top_docs.append(doc)
         except Exception as e:
             logger.warning(f"Reranking failed or skipped: {e}")
             top_docs = list(docs)
@@ -634,9 +612,9 @@ def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
     Two-gate quality check (both must pass):
       Gate A — Volume: at least 300 characters of combined content. This filters out
                trivially short or empty retrievals that cannot support a full answer.
-      Gate B — Relevance: at least one chunk must have a CrossEncoder rerank_score >= 0.10,
-               or reranking was disabled (score key absent). A batch of 12 semantically
-               unrelated chunks that all score near 0 should not trigger generation.
+      Gate B — Relevance: at least one chunk must have a calibrated sigmoid rerank_score >= 0.05
+               (ms-marco logit >= ~-2.94), or reranking was disabled (score key absent).
+               Off-topic batches where all logits fall below -4 score < 0.02 and are rejected.
 
     The old threshold (30 chars) was effectively no-op — almost any retrieval passed it,
     causing the LLM to hallucinate confidently on irrelevant context.
@@ -658,9 +636,9 @@ def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
     # If rerank_score is absent (reranking was skipped), we give benefit of the doubt.
     scores = [d.metadata.get("rerank_score") for d in docs]
     scored_chunks = [s for s in scores if s is not None]
-    if scored_chunks and max(scored_chunks) < 0.10:
+    if scored_chunks and max(scored_chunks) < 0.05:
         logger.info(
-            f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < 0.10. "
+            f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < 0.05. "
             "All retrieved chunks are semantically distant from the query."
         )
         return {"evidence_status": "insufficient"}
@@ -675,26 +653,34 @@ def should_generate(state: RAGState) -> str:
     return "decline_to_answer"
 
 
+def _build_user_prompt(
+    question: str,
+    context_str: str,
+    chat_history: Optional[List[Dict[str, str]]] = None,
+) -> str:
+    """Builds the grounded user prompt with optional recent conversation history."""
+    history_lines = []
+    if chat_history:
+        for m in chat_history[-4:]:
+            role = "User" if m.get("role") == "user" else "Assistant"
+            content = m.get("content", "").strip()
+            if content:
+                history_lines.append(f"{role}: {content}")
+    history_block = (
+        "<conversation_history>\n" + "\n".join(history_lines) + "\n</conversation_history>\n\n"
+        if history_lines
+        else ""
+    )
+    return f"{history_block}Retrieved Context:\n{context_str}\n\nQuestion: {question}\n\nAnswer:"
+
+
 def generate_answer_node(state: RAGState) -> Dict[str, Any]:
     """Node 4: Call LLM with strict grounding prompt and mapped citations [1], [2]."""
     query = state["question"]
     docs = state.get("reranked_docs", [])
     history = state.get("chat_history") or []
     context_str, metadata_by_index = format_context(docs)
-
-    history_lines = []
-    for m in history[-4:]:
-        role = "User" if m.get("role") == "user" else "Assistant"
-        content = m.get("content", "").strip()
-        if content:
-            history_lines.append(f"{role}: {content}")
-    history_block = (
-        f"<conversation_history>\n" + "\n".join(history_lines) + "\n</conversation_history>\n\n"
-        if history_lines
-        else ""
-    )
-
-    user_prompt = f"{history_block}Retrieved Context:\n{context_str}\n\nQuestion: {query}\n\nAnswer:"
+    user_prompt = _build_user_prompt(query, context_str, history)
     llm = get_chat_llm()
 
     if llm is not None:
@@ -711,7 +697,7 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
             if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str) and len(docs) > 1:
                 try:
                     compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
-                    retry_prompt = f"{history_block}Retrieved Context:\n{compact_ctx}\n\nQuestion: {query}\n\nAnswer:"
+                    retry_prompt = _build_user_prompt(query, compact_ctx, history)
                     response = llm.invoke([
                         SystemMessage(content=SYSTEM_PROMPT),
                         HumanMessage(content=retry_prompt),
@@ -897,21 +883,7 @@ def stream_rag_pipeline(
         "server_timings": server_timings,
     }
 
-    # Format conversation history block if available
-    history_lines = []
-    if chat_history:
-        for m in chat_history[-4:]:
-            role = "User" if m.get("role") == "user" else "Assistant"
-            content = m.get("content", "").strip()
-            if content:
-                history_lines.append(f"{role}: {content}")
-    history_block = (
-        f"<conversation_history>\n" + "\n".join(history_lines) + "\n</conversation_history>\n\n"
-        if history_lines
-        else ""
-    )
-
-    user_prompt = f"{history_block}Retrieved Context:\n{context_str}\n\nQuestion: {question}\n\nAnswer:"
+    user_prompt = _build_user_prompt(question, context_str, chat_history)
     llm = get_chat_llm()
 
     t_llm_start = time.perf_counter()
@@ -944,7 +916,7 @@ def stream_rag_pipeline(
             if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str) and len(reranked_docs) > 1:
                 try:
                     compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
-                    retry_prompt = f"{history_block}Retrieved Context:\n{compact_ctx}\n\nQuestion: {question}\n\nAnswer:"
+                    retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
                     for chunk in llm.stream(
                         [
                             SystemMessage(content=SYSTEM_PROMPT),

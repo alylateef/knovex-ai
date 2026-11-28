@@ -565,14 +565,13 @@ async def delete_document(
 # Chat & RAG Endpoints
 # ---------------------------------------------------------
 
-@router.post("/chat/query", response_model=ChatMessageResponse)
-async def chat_query(
+async def _resolve_conversation_and_history(
+    db: AsyncSession,
     payload: ChatMessageRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_async_db),
+    current_user: User,
+    history_limit: int = 4,
 ):
-    """Executes the LangGraph RAG pipeline and returns grounded answers with validated citations."""
-    # 1. Get or create conversation and fetch prior turn history for coreference resolution
+    """Fetch existing conversation + recent turns, or create a new conversation."""
     conv_id = payload.conversation_id
     prior_chat_history = []
     if conv_id:
@@ -583,7 +582,7 @@ async def chat_query(
             select(Message)
             .where(Message.conversation_id == conv_id)
             .order_by(Message.created_at.desc())
-            .limit(4)
+            .limit(history_limit)
         )
         prior_chat_history = [
             {"role": m.role, "content": m.content}
@@ -598,6 +597,17 @@ async def chat_query(
         db.add(conv)
         await db.flush()
         conv_id = conv.id
+    return conv_id, prior_chat_history
+
+
+@router.post("/chat/query", response_model=ChatMessageResponse)
+async def chat_query(
+    payload: ChatMessageRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Executes the LangGraph RAG pipeline and returns grounded answers with validated citations."""
+    conv_id, prior_chat_history = await _resolve_conversation_and_history(db, payload, current_user)
 
     # 2. Save user message
     user_msg = Message(conversation_id=conv_id, role="user", content=payload.message)
@@ -663,32 +673,7 @@ async def chat_stream(
     """Streams RAG generation tokens live over Server-Sent Events (SSE)."""
     import json
 
-    # 1. Get or create conversation and fetch prior turn history for coreference resolution
-    conv_id = payload.conversation_id
-    prior_chat_history = []
-    if conv_id:
-        conv = await db.get(Conversation, conv_id)
-        if not conv or conv.tenant_id != current_user.tenant_id:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        prior_res = await db.execute(
-            select(Message)
-            .where(Message.conversation_id == conv_id)
-            .order_by(Message.created_at.desc())
-            .limit(4)
-        )
-        prior_chat_history = [
-            {"role": m.role, "content": m.content}
-            for m in reversed(prior_res.scalars().all())
-        ]
-    else:
-        conv = Conversation(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            title=html.escape(payload.message[:50]),  # sanitize to prevent stored XSS in future admin panels
-        )
-        db.add(conv)
-        await db.flush()
-        conv_id = conv.id
+    conv_id, prior_chat_history = await _resolve_conversation_and_history(db, payload, current_user)
 
     # 2. Save user message
     user_msg = Message(conversation_id=conv_id, role="user", content=payload.message)
@@ -707,7 +692,6 @@ async def chat_stream(
         final_answer = ""
         final_citations = []
         final_evidence = "sufficient"
-        all_metadata_citations = []
 
         for event in stream_rag_pipeline(
             question=question,
@@ -716,7 +700,6 @@ async def chat_stream(
             chat_history=prior_chat_history,
         ):
             if event["type"] == "metadata":
-                all_metadata_citations = event.get("citations", [])
                 yield f"data: {json.dumps(event)}\n\n"
                 await asyncio.sleep(0)
             elif event["type"] == "delta":
@@ -724,9 +707,6 @@ async def chat_stream(
                 await asyncio.sleep(0)
             elif event["type"] == "done":
                 final_answer = event.get("answer", "")
-                # Use only the citations the LLM explicitly referenced in its answer.
-                # Do NOT fall back to all_metadata_citations — that would fabricate citations
-                # for answers that contain no [n] markers (refusals, off-topic responses).
                 final_citations = event.get("citations", [])
                 final_evidence = event.get("evidence_status", "sufficient")
                 yield f"data: {json.dumps(event)}\n\n"
