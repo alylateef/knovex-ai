@@ -605,30 +605,31 @@ def get_chat_llm():
     return None
 
 
+MIN_EVIDENCE_CHARS = 30
+MIN_RERANK_SCORE = 0.05
+
+
 def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
     """
     Node 3: Assess whether retrieved chunks contain sufficient grounded evidence.
 
     Two-gate quality check (both must pass):
-      Gate A — Volume: at least 300 characters of combined content. This filters out
-               trivially short or empty retrievals that cannot support a full answer.
+      Gate A — Non-empty guard: at least 30 characters of combined content so blank or
+               degenerate chunks are rejected without blocking valid short FAQ notes.
       Gate B — Relevance: at least one chunk must have a calibrated sigmoid rerank_score >= 0.05
                (ms-marco logit >= ~-2.94), or reranking was disabled (score key absent).
                Off-topic batches where all logits fall below -4 score < 0.02 and are rejected.
-
-    The old threshold (30 chars) was effectively no-op — almost any retrieval passed it,
-    causing the LLM to hallucinate confidently on irrelevant context.
     """
     docs = state.get("reranked_docs", [])
     if not docs:
         return {"evidence_status": "insufficient"}
 
-    # Gate A: combined character volume
+    # Gate A: non-empty content guard
     combined_len = sum(len(d.page_content.strip()) for d in docs)
-    if combined_len < 300:
+    if combined_len < MIN_EVIDENCE_CHARS:
         logger.info(
-            f"Evidence gate A failed: combined_len={combined_len} < 300. "
-            "Refusing to generate — insufficient context volume."
+            f"Evidence gate A failed: combined_len={combined_len} < {MIN_EVIDENCE_CHARS}. "
+            "Refusing to generate — empty or degenerate context."
         )
         return {"evidence_status": "insufficient"}
 
@@ -636,9 +637,9 @@ def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
     # If rerank_score is absent (reranking was skipped), we give benefit of the doubt.
     scores = [d.metadata.get("rerank_score") for d in docs]
     scored_chunks = [s for s in scores if s is not None]
-    if scored_chunks and max(scored_chunks) < 0.05:
+    if scored_chunks and max(scored_chunks) < MIN_RERANK_SCORE:
         logger.info(
-            f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < 0.05. "
+            f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < {MIN_RERANK_SCORE}. "
             "All retrieved chunks are semantically distant from the query."
         )
         return {"evidence_status": "insufficient"}
