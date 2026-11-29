@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     # Reranker
     ENABLE_RERANKER: bool = True
     RERANKER_MODEL_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    RERANKER_TOP_K: int = 5
+    RERANKER_TOP_K: int = 7
     RETRIEVAL_CANDIDATE_LIMIT: int = 25
 
     # Primary LLM Configuration
@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     UPLOAD_DIR: Path = Path("./data/uploads")
     MAX_UPLOAD_SIZE_BYTES: int = 15 * 1024 * 1024  # 15 MB
     CHUNK_SIZE: int = 800
-    CHUNK_OVERLAP: int = 150
+    CHUNK_OVERLAP: int = 200
 
     # Rate Limiting
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 60
