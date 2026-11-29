@@ -9,6 +9,7 @@ from functools import lru_cache
 import logging
 import math
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -313,6 +314,22 @@ def retrieve_node(state: RAGState) -> Dict[str, Any]:
     return {"retrieved_docs": docs}
 
 
+_SUMMARY_QUERY_RE = re.compile(
+    r"\b("
+    r"summarize|summarise|summary|overview|tl;?dr|key\s+points|main\s+points|takeaways|"
+    r"what\s+is\s+(?:this|the)\s+(?:doc|document|file|pdf|page|report|resume|cv)\s+about|"
+    r"what\s+(?:does|is)\s+(?:this|the)\s+(?:doc|document|file|pdf)\s+(?:cover|contain|say)|"
+    r"describe\s+(?:this|the)\s+(?:doc|document|file|pdf)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_summary_query(query: str) -> bool:
+    """Detect broad document summary/overview requests where CrossEncoder scores are naturally low."""
+    return bool(query and _SUMMARY_QUERY_RE.search(query))
+
+
 def rerank_node(state: RAGState) -> Dict[str, Any]:
     """
     Node 2: CrossEncoder reranking.
@@ -324,10 +341,22 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
     if not docs:
         return {"reranked_docs": []}
 
+    query = state.get("search_query") or state.get("question", "")
+    doc_order_key = lambda d: (
+        str(d.metadata.get("source", "")),
+        int(d.metadata.get("page", 0)),
+        int(d.metadata.get("chunk_index", 0)),
+    )
+
+    # For broad summary/overview queries, CrossEncoder against a meta-instruction like
+    # "summarize this document" is meaningless; preserve natural reading order from page 1.
+    if _is_summary_query(query):
+        selected_docs = sorted(docs, key=doc_order_key)[: settings.RERANKER_TOP_K]
+        return {"reranked_docs": selected_docs}
+
     top_docs: List[Document] = []
     if state.get("rerank", True):
         try:
-            query = state.get("search_query") or state.get("question", "")
             encoder = get_cross_encoder()
             # Cap scoring query to 400 chars (~90 tokens) to ensure CrossEncoder devotes
             # the remaining 400+ tokens of its 512-token max_length window to the document passage
@@ -355,13 +384,7 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
     selected_docs = top_docs[: settings.RERANKER_TOP_K]
 
     # Sort selected chunks in original document order for uninterrupted context reading
-    selected_docs.sort(
-        key=lambda d: (
-            str(d.metadata.get("source", "")),
-            int(d.metadata.get("page", 0)),
-            int(d.metadata.get("chunk_index", 0)),
-        )
-    )
+    selected_docs.sort(key=doc_order_key)
 
     return {"reranked_docs": selected_docs}
 
@@ -638,9 +661,13 @@ def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
         return {"evidence_status": "insufficient"}
 
     # Gate B: relevance check via CrossEncoder sigmoid score.
-    # Table chunks (is_table=True) are EXEMPT from this gate: ms-marco-MiniLM is trained
-    # on prose passages and reliably underscores Markdown tables even when they contain
-    # the exact answer. Gate A already guarantees table content is non-empty.
+    # Exempt cases where Gate A already confirms non-empty workspace content:
+    # 1. Broad summary/overview queries ("summarize this", "what is this doc about")
+    # 2. Table chunks (is_table=True): ms-marco-MiniLM is trained on prose and underscores tables.
+    query = state.get("search_query") or state.get("question", "")
+    if _is_summary_query(query):
+        return {"evidence_status": "sufficient"}
+
     table_chunks = [d for d in docs if d.metadata.get("is_table")]
     prose_chunks = [d for d in docs if not d.metadata.get("is_table")]
 
@@ -857,7 +884,11 @@ def stream_rag_pipeline(
         server_timings["norm_ms"] = norm_ms
 
     # 3. Assess evidence
-    evidence_res = assess_evidence_node({"reranked_docs": reranked_docs})
+    evidence_res = assess_evidence_node({
+        "question": question,
+        "search_query": search_query,
+        "reranked_docs": reranked_docs,
+    })
     evidence_status = evidence_res.get("evidence_status", "insufficient")
 
     if evidence_status != "sufficient" or not reranked_docs:
