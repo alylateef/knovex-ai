@@ -134,6 +134,8 @@ _ROMAN_URDU_MARKERS = {
     "mein", "main", "aur", "ya", "par", "pe", "se", "ko", "ka", "ki", "ke", "bhi",
     "toh", "to", "yeh", "ye", "woh", "wo", "sab", "kuch", "bohot", "bahut", "sirf",
     "paas", "baad", "pehle", "chahiye", "sakte", "sakti", "sakta", "kuchh",
+    # Common shorthand spellings used in chat/Roman Urdu typing
+    "btao", "bta", "kro", "krna", "kru", "hy", "ni",
 }
 
 # Bounded LRU cache for cross-lingual query normalization (caps memory at ~4096 entries).
@@ -163,6 +165,8 @@ def is_non_english_query(query: str) -> bool:
     strong_triggers = {
         "kya", "kyun", "kyu", "kaise", "bina", "baghair", "nahi", "nhi",
         "hota", "hoga", "hogi", "hain", "karna", "batao", "bataiye", "chahiye",
+        # Common Roman Urdu shorthand spellings (typos in formal sense but standard in chat)
+        "btao", "bta", "hy",
     }
     if any(t in strong_triggers for t in tokens):
         return True
@@ -633,16 +637,27 @@ def assess_evidence_node(state: RAGState) -> Dict[str, Any]:
         )
         return {"evidence_status": "insufficient"}
 
-    # Gate B: at least one chunk with meaningful CrossEncoder relevance
-    # If rerank_score is absent (reranking was skipped), we give benefit of the doubt.
-    scores = [d.metadata.get("rerank_score") for d in docs]
-    scored_chunks = [s for s in scores if s is not None]
-    if scored_chunks and max(scored_chunks) < MIN_RERANK_SCORE:
-        logger.info(
-            f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < {MIN_RERANK_SCORE}. "
-            "All retrieved chunks are semantically distant from the query."
-        )
-        return {"evidence_status": "insufficient"}
+    # Gate B: relevance check via CrossEncoder sigmoid score.
+    # Table chunks (is_table=True) are EXEMPT from this gate: ms-marco-MiniLM is trained
+    # on prose passages and reliably underscores Markdown tables even when they contain
+    # the exact answer. Gate A already guarantees table content is non-empty.
+    table_chunks = [d for d in docs if d.metadata.get("is_table")]
+    prose_chunks = [d for d in docs if not d.metadata.get("is_table")]
+
+    has_viable_table = any(
+        len(d.page_content.strip()) >= MIN_EVIDENCE_CHARS for d in table_chunks
+    )
+
+    if not has_viable_table:
+        # No table chunk to fall back on — enforce prose relevance gate
+        scores = [d.metadata.get("rerank_score") for d in prose_chunks]
+        scored_chunks = [s for s in scores if s is not None]
+        if scored_chunks and max(scored_chunks) < MIN_RERANK_SCORE:
+            logger.info(
+                f"Evidence gate B failed: best rerank_score={max(scored_chunks):.4f} < {MIN_RERANK_SCORE}. "
+                "All retrieved prose chunks are semantically distant from the query."
+            )
+            return {"evidence_status": "insufficient"}
 
     return {"evidence_status": "sufficient"}
 
