@@ -565,6 +565,25 @@ async def delete_document(
 # Chat & RAG Endpoints
 # ---------------------------------------------------------
 
+async def _get_owned_conversation(
+    db: AsyncSession,
+    conversation_id: str,
+    current_user: User,
+) -> Conversation:
+    """Fetch a conversation only if it belongs to both the user's tenant and the user."""
+    res = await db.execute(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.tenant_id == current_user.tenant_id,
+            Conversation.user_id == current_user.id,
+        )
+    )
+    conv = res.scalar_one_or_none()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conv
+
+
 async def _resolve_conversation_and_history(
     db: AsyncSession,
     payload: ChatMessageRequest,
@@ -575,9 +594,7 @@ async def _resolve_conversation_and_history(
     conv_id = payload.conversation_id
     prior_chat_history = []
     if conv_id:
-        conv = await db.get(Conversation, conv_id)
-        if not conv or conv.tenant_id != current_user.tenant_id:
-            raise HTTPException(status_code=404, detail="Conversation not found")
+        await _get_owned_conversation(db, conv_id, current_user)
         prior_res = await db.execute(
             select(Message)
             .where(Message.conversation_id == conv_id)
@@ -762,15 +779,7 @@ async def get_conversation(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Fetches a conversation with its full message history and citations."""
-    res = await db.execute(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.tenant_id == current_user.tenant_id,
-        )
-    )
-    conv = res.scalar_one_or_none()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = await _get_owned_conversation(db, conversation_id, current_user)
 
     messages_res = await db.execute(
         select(Message)
@@ -799,15 +808,7 @@ async def patch_conversation(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Renames or patches a conversation title."""
-    res = await db.execute(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.tenant_id == current_user.tenant_id,
-        )
-    )
-    conv = res.scalar_one_or_none()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = await _get_owned_conversation(db, conversation_id, current_user)
 
     if payload.title is not None:
         conv.title = payload.title[:200]
@@ -824,15 +825,7 @@ async def delete_conversation(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Deletes a conversation and all its messages."""
-    res = await db.execute(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.tenant_id == current_user.tenant_id,
-        )
-    )
-    conv = res.scalar_one_or_none()
-    if not conv:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv = await _get_owned_conversation(db, conversation_id, current_user)
 
     await db.delete(conv)
     await db.commit()
