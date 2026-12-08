@@ -56,13 +56,13 @@ class Settings(BaseSettings):
 
     # Primary LLM Configuration
     GROQ_API_KEY: Optional[str] = Field(default=None, alias="GROQ_API_KEY")
-    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
 
     # Secondary LLM Configuration (Optional fallback)
     XAI_API_KEY: Optional[str] = Field(default=None, alias="XAI_API_KEY")
     GROK_MODEL: str = "grok-2-latest"
     GROK_TEMPERATURE: float = 0.0
-    GROK_MAX_TOKENS: int = 2048  # Increased from 512 to prevent mid-sentence answer/citation cutoffs
+    GROK_MAX_TOKENS: int = 768  # Safe ceiling under Groq OTPM limits while preventing cutoffs
 
     # Storage & Document Ingestion
     UPLOAD_DIR: Path = Path("./data/uploads")

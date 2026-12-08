@@ -218,7 +218,7 @@ def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str
         _NORMALIZATION_CACHE.move_to_end(clean_q)
         return _NORMALIZATION_CACHE[clean_q]
 
-    llm = get_chat_llm()
+    llm = get_chat_llm(max_tokens=128)
     if llm is None:
         return clean_q
 
@@ -322,7 +322,7 @@ def decompose_query(query: str) -> List[str]:
         _DECOMPOSITION_CACHE.move_to_end(clean_q)
         return list(_DECOMPOSITION_CACHE[clean_q])
 
-    llm = get_chat_llm()
+    llm = get_chat_llm(max_tokens=128)
     if llm is None:
         return [clean_q]
 
@@ -732,10 +732,13 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
     return []
 
 
-def get_chat_llm():
-    """Initializes the configured LLM instance (Groq or xAI)."""
-    # Enforce minimum 2048 tokens to strictly prevent mid-sentence cutoffs and missing citations
-    max_tokens = max(2048, getattr(settings, "GROK_MAX_TOKENS", 2048))
+def get_chat_llm(max_tokens: Optional[int] = None):
+    """Initializes the configured LLM instance (Groq or xAI) with safe OTPM token ceiling."""
+    resolved_max = (
+        max_tokens
+        if max_tokens is not None
+        else min(768, max(512, getattr(settings, "GROK_MAX_TOKENS", 768)))
+    )
 
     if settings.GROQ_API_KEY and settings.GROQ_API_KEY.strip() and not settings.GROQ_API_KEY.startswith("gsk-your"):
         try:
@@ -744,7 +747,7 @@ def get_chat_llm():
                 groq_api_key=settings.GROQ_API_KEY,
                 model_name=settings.GROQ_MODEL,
                 temperature=settings.GROK_TEMPERATURE,
-                max_tokens=max_tokens,
+                max_tokens=resolved_max,
             )
         except Exception as e:
             logger.error(f"Failed to initialize ChatGroq: {e}")
@@ -756,7 +759,7 @@ def get_chat_llm():
                 xai_api_key=settings.XAI_API_KEY,
                 model=settings.GROK_MODEL,
                 temperature=settings.GROK_TEMPERATURE,
-                max_tokens=max_tokens,
+                max_tokens=resolved_max,
             )
         except Exception as e:
             logger.error(f"Failed to initialize ChatXAI: {e}")
@@ -874,7 +877,8 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
                         time.sleep(2.0)
                     compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(query, compact_ctx, history)
-                    response = llm.invoke([
+                    retry_llm = get_chat_llm(max_tokens=300) or llm
+                    response = retry_llm.invoke([
                         SystemMessage(content=SYSTEM_PROMPT),
                         HumanMessage(content=retry_prompt),
                     ])
@@ -1107,7 +1111,8 @@ def stream_rag_pipeline(
                         time.sleep(2.0)
                     compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
-                    for chunk in llm.stream(
+                    retry_llm = get_chat_llm(max_tokens=300) or llm
+                    for chunk in retry_llm.stream(
                         [
                             SystemMessage(content=SYSTEM_PROMPT),
                             HumanMessage(content=retry_prompt),
