@@ -313,6 +313,21 @@ export async function apiAskQuestion(payload: {
     let serverConvId = payload.conversation_id || '';
     let evidenceStatus = 'sufficient';
     const chunks: Record<string, SourceChunk> = {};
+    const setChunksFromCitations = (citationsList: any[]) => {
+      for (const k of Object.keys(chunks)) delete chunks[k];
+      citationsList.forEach((c: any, idx: number) => {
+        const chunkId = `chk-${c.document_id}-${c.chunk_index}-${idx}`;
+        chunks[chunkId] = {
+          id: chunkId,
+          doc_id: c.document_id,
+          filename: c.filename,
+          page: c.page_number || 1,
+          char_count: (c.snippet || '').length,
+          text: c.snippet || '',
+          scores: { rerank: c.relevance_score ?? 1.0 },
+        };
+      });
+    };
 
     // Real timing measurements (not estimates)
     let metadataMs: number | null = null; // when retrieval+rerank finished
@@ -344,18 +359,7 @@ export async function apiAskQuestion(payload: {
             }
             const citations = event.citations || [];
             evidenceStatus = event.evidence_status || 'sufficient';
-            citations.forEach((c: any, idx: number) => {
-              const chunkId = `chk-${c.document_id}-${c.chunk_index}-${idx}`;
-              chunks[chunkId] = {
-                id: chunkId,
-                doc_id: c.document_id,
-                filename: c.filename,
-                page: c.page_number || 1,
-                char_count: (c.snippet || '').length,
-                text: c.snippet || '',
-                scores: { rerank: c.relevance_score ?? 1.0 },
-              };
-            });
+            setChunksFromCitations(citations);
             payload.onMetadata?.(chunks, serverConvId);
           } else if (event.type === 'delta' && event.content) {
             if (ttftMs === null) ttftMs = Math.round(performance.now() - start);
@@ -364,6 +368,9 @@ export async function apiAskQuestion(payload: {
           } else if (event.type === 'done') {
             if (event.answer) accumulatedText = event.answer;
             if (event.evidence_status) evidenceStatus = event.evidence_status;
+            if (Array.isArray(event.citations)) {
+              setChunksFromCitations(event.citations);
+            }
           }
         } catch {
           // ignore non-critical stream framing errors
