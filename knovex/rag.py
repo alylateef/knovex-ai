@@ -566,7 +566,7 @@ SYSTEM_PROMPT = """You are Knovex AI, a document assistant. You answer questions
 - Reply in the user's language and style (English, Urdu, Roman Urdu or Hinglish). Keep source terms, names and numbers exactly as written.
 - Be as short as the question allows: one or two sentences for a simple lookup, short bullets for steps or several items, no tables unless asked, no preamble, no restating the question, no closing offers.
 - Say "the documents" or the document name, not "retrieved context" or "excerpt".
-- Citations: after each claim, cite the numbered block(s) that directly support it, like [2] or [2][4]. Cite only blocks you actually used, and never a number that is not in the context. Do not make a statement that no block supports."""
+- Citations: after each claim, cite the numbered block(s) that directly support it, like [2] or [2][4]. Cite only blocks you actually used, and never a number that is not in the context. Do not make a statement that no block supports. Use ONLY plain numeric brackets like [2] or [2][4]; never add line numbers or symbols such as [2†L13-L15]."""
 
 
 def _stitch_adjacent_chunks(docs: List[Document]) -> List[Document]:
@@ -705,6 +705,16 @@ def format_context(docs: List[Document], max_chars: int = 10000) -> Tuple[str, D
     return formatted_context, metadata_by_index
 
 
+_OPENAI_CITATION_RE = re.compile(r"[\[【](\d+)†[^\]】]*[\]】]")
+
+
+def _normalize_citation_markers(answer: str) -> str:
+    """Strip OpenAI-style line annotations (e.g. [2†L13-L15] or 【2†L13-L15】) down to [2]."""
+    if not answer or "†" not in answer:
+        return answer
+    return _OPENAI_CITATION_RE.sub(r"[\1]", answer)
+
+
 def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Extracts [1], [2] citation markers from generated text and maps them to chunk metadata.
@@ -714,10 +724,10 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
     without grounding), we return an empty list rather than fabricating citations from the
     top chunks — fabricated citations erode user trust and are actively misleading.
     """
-    import re
+    normalized = _normalize_citation_markers(answer)
     used_indices = {
         int(m)
-        for m in re.findall(r"\[(\d+)\]", answer)
+        for m in re.findall(r"\[(\d+)\]", normalized)
         if int(m) in metadata_by_index
     }
     if used_indices:
@@ -909,6 +919,7 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
     else:
         answer = "No LLM API key configured. Add GROQ_API_KEY in .env to enable live LLM generation."
 
+    answer = _normalize_citation_markers(answer)
     citations = extract_citations(answer, metadata_by_index)
     return {"answer": answer, "citations": citations}
 
@@ -1151,7 +1162,7 @@ def stream_rag_pipeline(
         full_answer_parts.append(fallback)
         yield {"type": "delta", "content": fallback}
 
-    full_answer = "".join(full_answer_parts)
+    full_answer = _normalize_citation_markers("".join(full_answer_parts))
     # Extract only citations the LLM explicitly referenced with [n] markers.
     # This prevents fabricated citations when LLM writes a refusal or un-grounded answer.
     citations = extract_citations(full_answer, metadata_by_index)
