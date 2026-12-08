@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     XAI_API_KEY: Optional[str] = Field(default=None, alias="XAI_API_KEY")
     GROK_MODEL: str = "grok-2-latest"
     GROK_TEMPERATURE: float = 0.0
-    GROK_MAX_TOKENS: int = 768  # Safe ceiling under Groq OTPM limits while preventing cutoffs
+    GROK_MAX_TOKENS: int = 2048  # Full answer headroom; qwen models are capped at 768 in get_chat_llm()
 
     # Storage & Document Ingestion
     UPLOAD_DIR: Path = Path("./data/uploads")

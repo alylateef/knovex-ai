@@ -218,7 +218,7 @@ def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str
         _NORMALIZATION_CACHE.move_to_end(clean_q)
         return _NORMALIZATION_CACHE[clean_q]
 
-    llm = get_chat_llm(max_tokens=128)
+    llm = get_chat_llm(max_tokens=256)
     if llm is None:
         return clean_q
 
@@ -322,7 +322,7 @@ def decompose_query(query: str) -> List[str]:
         _DECOMPOSITION_CACHE.move_to_end(clean_q)
         return list(_DECOMPOSITION_CACHE[clean_q])
 
-    llm = get_chat_llm(max_tokens=128)
+    llm = get_chat_llm(max_tokens=256)
     if llm is None:
         return [clean_q]
 
@@ -733,22 +733,31 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
 
 
 def get_chat_llm(max_tokens: Optional[int] = None):
-    """Initializes the configured LLM instance (Groq or xAI) with safe OTPM token ceiling."""
-    resolved_max = (
-        max_tokens
-        if max_tokens is not None
-        else min(768, max(512, getattr(settings, "GROK_MAX_TOKENS", 768)))
-    )
+    """Initializes the configured LLM instance (Groq or xAI) with model-aware token limits."""
+    model_name = settings.GROQ_MODEL
+    is_qwen = "qwen" in model_name.lower()
+    is_gpt_oss = "gpt-oss" in model_name.lower()
+
+    if max_tokens is not None:
+        resolved_max = max_tokens
+    elif is_qwen:
+        resolved_max = min(768, max(512, getattr(settings, "GROK_MAX_TOKENS", 768)))
+    else:
+        resolved_max = max(2048, getattr(settings, "GROK_MAX_TOKENS", 2048))
 
     if settings.GROQ_API_KEY and settings.GROQ_API_KEY.strip() and not settings.GROQ_API_KEY.startswith("gsk-your"):
         try:
             from langchain_groq import ChatGroq
-            return ChatGroq(
-                groq_api_key=settings.GROQ_API_KEY,
-                model_name=settings.GROQ_MODEL,
-                temperature=settings.GROK_TEMPERATURE,
-                max_tokens=resolved_max,
-            )
+            groq_kwargs: Dict[str, Any] = {
+                "groq_api_key": settings.GROQ_API_KEY,
+                "model_name": model_name,
+                "temperature": settings.GROK_TEMPERATURE,
+                "max_tokens": resolved_max,
+            }
+            # Reasoning models count hidden thinking tokens against max_tokens; keep effort low for crisp RAG output.
+            if is_gpt_oss:
+                groq_kwargs["reasoning_effort"] = "low"
+            return ChatGroq(**groq_kwargs)
         except Exception as e:
             logger.error(f"Failed to initialize ChatGroq: {e}")
 
@@ -877,7 +886,7 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
                         time.sleep(2.0)
                     compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(query, compact_ctx, history)
-                    retry_llm = get_chat_llm(max_tokens=300) or llm
+                    retry_llm = get_chat_llm(max_tokens=600) or llm
                     response = retry_llm.invoke([
                         SystemMessage(content=SYSTEM_PROMPT),
                         HumanMessage(content=retry_prompt),
@@ -1111,7 +1120,7 @@ def stream_rag_pipeline(
                         time.sleep(2.0)
                     compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
-                    retry_llm = get_chat_llm(max_tokens=300) or llm
+                    retry_llm = get_chat_llm(max_tokens=600) or llm
                     for chunk in retry_llm.stream(
                         [
                             SystemMessage(content=SYSTEM_PROMPT),
