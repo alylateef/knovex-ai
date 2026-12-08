@@ -719,7 +719,7 @@ async def chat_stream(
                     conversation_id=conv_id,
                     role="assistant",
                     content=final_answer,
-                    citations=final_citations or all_metadata_citations,
+                    citations=final_citations,
                     evidence_status=final_evidence,
                 )
                 sync_db.add(assistant_msg)

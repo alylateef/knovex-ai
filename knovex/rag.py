@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -304,7 +305,7 @@ def _is_complex_query(query: str) -> bool:
     if has_list_structure:
         return True
 
-    return len(words) > 14
+    return len(words) > 24
 
 
 def decompose_query(query: str) -> List[str]:
@@ -866,9 +867,11 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
         except Exception as e:
             err_str = str(e).lower()
             logger.warning(f"LLM API invocation error: {e}")
-            # Self-healing retry on 413 / rate limit: reduce context to top 2 chunks and retry
-            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str) and len(docs) > 1:
+            # Self-healing retry on 413 / rate limit: brief backoff + reduce context to top 2 chunks and retry
+            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(docs) > 1:
                 try:
+                    if "rate_limit" in err_str or "429" in err_str:
+                        time.sleep(2.0)
                     compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(query, compact_ctx, history)
                     response = llm.invoke([
@@ -1097,9 +1100,11 @@ def stream_rag_pipeline(
             logger.warning(f"LLM streaming error: {e}")
             retried = False
 
-            # Self-healing retry on 413 / rate limit: reduce context to top 2 chunks and retry immediately
-            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str) and len(reranked_docs) > 1:
+            # Self-healing retry on 413 / rate limit: brief backoff + reduce context to top 2 chunks and retry
+            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(reranked_docs) > 1:
                 try:
+                    if "rate_limit" in err_str or "429" in err_str:
+                        time.sleep(2.0)
                     compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
                     for chunk in llm.stream(
