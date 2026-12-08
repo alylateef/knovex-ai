@@ -249,71 +249,6 @@ def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str
     return clean_q
 
 
-# ---------------------------------------------------------
-# LangGraph Workflow State & Nodes
-# ---------------------------------------------------------
-
-class RAGState(TypedDict, total=False):
-    question: str
-    search_query: str
-    tenant_id: str
-    rerank: bool
-    chat_history: Optional[List[Dict[str, str]]]
-    retrieved_docs: List[Document]
-    reranked_docs: List[Document]
-    evidence_status: str  # "sufficient" | "insufficient"
-    answer: str
-    citations: List[Dict[str, Any]]
-
-
-def normalize_query_node(state: RAGState) -> Dict[str, Any]:
-    """Node 0: Pre-retrieval cross-lingual normalization and coreference resolution."""
-    q = state.get("question", "")
-    history = state.get("chat_history")
-    sq = normalize_search_query(q, chat_history=history)
-    return {"search_query": sq}
-
-
-def retrieve_node(state: RAGState) -> Dict[str, Any]:
-    """Node 1: Tenant-isolated hybrid retrieval via LangChain VectorStoreRetriever."""
-    tenant_id = state["tenant_id"]
-
-    # Guard: tenant_id must be a non-empty string. An empty or None tenant_id
-    # would produce a Qdrant MatchValue("") filter that silently returns 0 results,
-    # making every query look like "no documents found". Fail loudly instead.
-    if not tenant_id or not isinstance(tenant_id, str) or not tenant_id.strip():
-        logger.error(f"retrieve_node called with invalid tenant_id: {tenant_id!r}")
-        raise ValueError(
-            f"Invalid tenant_id passed to RAG pipeline: {tenant_id!r}. "
-            "This is an authentication or routing bug — tenant must be resolved before retrieval."
-        )
-
-    query = state.get("search_query") or state.get("question", "")
-    store = get_vector_store()
-
-    retriever = store.as_retriever(
-        search_kwargs={
-            "k": settings.RETRIEVAL_CANDIDATE_LIMIT,
-            "filter": qmodels.Filter(
-                must=[
-                    qmodels.FieldCondition(
-                        key="metadata.tenant_id",
-                        match=qmodels.MatchValue(value=tenant_id),
-                    )
-                ]
-            ),
-        }
-    )
-
-    try:
-        docs = retriever.invoke(query)
-    except Exception as e:
-        logger.error(f"Error during LangChain retrieval: {e}")
-        docs = []
-
-    return {"retrieved_docs": docs}
-
-
 _SUMMARY_QUERY_RE = re.compile(
     r"\b("
     r"summarize|summarise|summary|overview|tl;?dr|key\s+points|main\s+points|takeaways|"
@@ -328,6 +263,199 @@ _SUMMARY_QUERY_RE = re.compile(
 def _is_summary_query(query: str) -> bool:
     """Detect broad document summary/overview requests where CrossEncoder scores are naturally low."""
     return bool(query and _SUMMARY_QUERY_RE.search(query))
+
+
+# ---------------------------------------------------------
+# Heuristic-Gated Query Decomposition (Multi-Part / Comparison)
+# ---------------------------------------------------------
+
+_DECOMPOSITION_CACHE: OrderedDict[str, List[str]] = OrderedDict()
+_DECOMPOSITION_CACHE_MAXSIZE = 1024
+_MAX_SUB_QUERIES = 4
+
+_COMPLEX_COMPARE_RE = re.compile(
+    r"\b(compare|comparison|versus|vs\.?|difference\s+between|differences\s+between|respectively)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_complex_query(query: str) -> bool:
+    """
+    Fast heuristic (0.005 ms) to detect multi-part or comparative queries that
+    benefit from sub-query decomposition. Returns False for simple single-topic
+    and broad summary queries so they incur 0 ms extra overhead.
+    """
+    if not query or not query.strip() or _is_summary_query(query):
+        return False
+
+    words = re.findall(r"\b\w+\b", query)
+    if len(words) < 6:
+        return False
+
+    if _COMPLEX_COMPARE_RE.search(query):
+        return True
+
+    # Multiple distinct questions in one prompt
+    if query.count("?") >= 2:
+        return True
+
+    # Comma-separated or 'and'-joined multi-topic queries of meaningful length
+    has_list_structure = ("," in query or bool(re.search(r"\band\b", query, re.IGNORECASE))) and len(words) >= 8
+    if has_list_structure:
+        return True
+
+    return len(words) > 14
+
+
+def decompose_query(query: str) -> List[str]:
+    """
+    Splits a complex multi-part/comparative query into 2-4 focused English search phrases.
+    Simple and summary queries bypass the LLM and immediately return [query].
+    Falls back cleanly to [query] on any LLM error or rate limit.
+    """
+    clean_q = query.strip()
+    if not clean_q or not _is_complex_query(clean_q):
+        return [clean_q] if clean_q else []
+
+    if clean_q in _DECOMPOSITION_CACHE:
+        _DECOMPOSITION_CACHE.move_to_end(clean_q)
+        return list(_DECOMPOSITION_CACHE[clean_q])
+
+    llm = get_chat_llm()
+    if llm is None:
+        return [clean_q]
+
+    prompt = (
+        "Break the user's multi-part question into 2 to 4 concise, independent English search phrases "
+        "(3 to 8 words each) for document retrieval.\n"
+        "Preserve exact terms, names, grades, and numbers.\n"
+        "Return ONLY one search phrase per line, with no numbering, bullets, or quotes."
+    )
+
+    try:
+        response = llm.invoke([
+            SystemMessage(content=prompt),
+            HumanMessage(content=clean_q),
+        ])
+        raw_lines = response.content.strip().splitlines()
+        sub_queries: List[str] = []
+        seen_lower = set()
+        for line in raw_lines:
+            cleaned = re.sub(r"^[\s\-*•\d.)]+", "", line).strip().strip('"').strip("'")
+            if len(cleaned) > 2 and cleaned.lower() not in seen_lower:
+                seen_lower.add(cleaned.lower())
+                sub_queries.append(cleaned)
+            if len(sub_queries) >= _MAX_SUB_QUERIES:
+                break
+
+        if len(sub_queries) >= 2:
+            logger.info(f"Query decomposed into {len(sub_queries)} sub-queries: {sub_queries}")
+            _DECOMPOSITION_CACHE[clean_q] = sub_queries
+            _DECOMPOSITION_CACHE.move_to_end(clean_q)
+            if len(_DECOMPOSITION_CACHE) > _DECOMPOSITION_CACHE_MAXSIZE:
+                _DECOMPOSITION_CACHE.popitem(last=False)
+            return list(sub_queries)
+    except Exception as e:
+        logger.warning(f"Query decomposition failed, falling back to single query: {e}")
+
+    return [clean_q]
+
+
+def _deduplicate_docs(docs: List[Document]) -> List[Document]:
+    """Deduplicate retrieved chunks while preserving first-seen order."""
+    unique: List[Document] = []
+    seen = set()
+    for doc in docs:
+        doc_id = doc.metadata.get("document_id")
+        chunk_idx = doc.metadata.get("chunk_index")
+        key = (doc_id, chunk_idx) if (doc_id and chunk_idx is not None) else doc.page_content[:200]
+        if key not in seen:
+            seen.add(key)
+            unique.append(doc)
+    return unique
+
+
+# ---------------------------------------------------------
+# LangGraph Workflow State & Nodes
+# ---------------------------------------------------------
+
+class RAGState(TypedDict, total=False):
+    question: str
+    search_query: str
+    sub_queries: List[str]
+    tenant_id: str
+    rerank: bool
+    chat_history: Optional[List[Dict[str, str]]]
+    retrieved_docs: List[Document]
+    reranked_docs: List[Document]
+    evidence_status: str  # "sufficient" | "insufficient"
+    answer: str
+    citations: List[Dict[str, Any]]
+
+
+def normalize_query_node(state: RAGState) -> Dict[str, Any]:
+    """Node 0: Pre-retrieval cross-lingual normalization, coreference resolution, and gated decomposition."""
+    q = state.get("question", "")
+    history = state.get("chat_history")
+    sq = normalize_search_query(q, chat_history=history)
+    sub_qs = decompose_query(sq)
+    return {"search_query": sq, "sub_queries": sub_qs}
+
+
+def retrieve_node(state: RAGState) -> Dict[str, Any]:
+    """Node 1: Tenant-isolated hybrid retrieval (single or multi-query) via Qdrant."""
+    tenant_id = state["tenant_id"]
+
+    # Guard: tenant_id must be a non-empty string. An empty or None tenant_id
+    # would produce a Qdrant MatchValue("") filter that silently returns 0 results,
+    # making every query look like "no documents found". Fail loudly instead.
+    if not tenant_id or not isinstance(tenant_id, str) or not tenant_id.strip():
+        logger.error(f"retrieve_node called with invalid tenant_id: {tenant_id!r}")
+        raise ValueError(
+            f"Invalid tenant_id passed to RAG pipeline: {tenant_id!r}. "
+            "This is an authentication or routing bug — tenant must be resolved before retrieval."
+        )
+
+    query = state.get("search_query") or state.get("question", "")
+    sub_queries = [sq for sq in (state.get("sub_queries") or []) if sq and sq.strip()]
+    if not sub_queries:
+        sub_queries = [query] if query else []
+
+    if not sub_queries:
+        return {"retrieved_docs": []}
+
+    store = get_vector_store()
+    tenant_filter = qmodels.Filter(
+        must=[
+            qmodels.FieldCondition(
+                key="metadata.tenant_id",
+                match=qmodels.MatchValue(value=tenant_id),
+            )
+        ]
+    )
+
+    per_query_k = (
+        settings.RETRIEVAL_CANDIDATE_LIMIT
+        if len(sub_queries) == 1
+        else max(8, settings.RETRIEVAL_CANDIDATE_LIMIT // len(sub_queries))
+    )
+
+    retriever = store.as_retriever(
+        search_kwargs={
+            "k": per_query_k,
+            "filter": tenant_filter,
+        }
+    )
+
+    all_docs: List[Document] = []
+    for sq in sub_queries:
+        try:
+            all_docs.extend(retriever.invoke(sq))
+        except Exception as e:
+            logger.error(f"Error during LangChain retrieval for sub-query '{sq}': {e}")
+
+    docs = _deduplicate_docs(all_docs) if len(sub_queries) > 1 else all_docs
+    return {"retrieved_docs": docs}
 
 
 def rerank_node(state: RAGState) -> Dict[str, Any]:
@@ -380,8 +508,10 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
     else:
         top_docs = list(docs)
 
-    # Take the top K highest-scoring chunks
-    selected_docs = top_docs[: settings.RERANKER_TOP_K]
+    # Take the top K highest-scoring chunks (allow up to 10 when multi-query decomposed so all sub-topics fit)
+    is_decomposed = len(state.get("sub_queries") or []) > 1
+    top_k = min(10, settings.RERANKER_TOP_K + 3) if is_decomposed else settings.RERANKER_TOP_K
+    selected_docs = top_docs[:top_k]
 
     # Sort selected chunks in original document order for uninterrupted context reading
     selected_docs.sort(key=doc_order_key)
@@ -821,6 +951,7 @@ def run_rag_pipeline(
     initial_state: RAGState = {
         "question": question,
         "search_query": question,
+        "sub_queries": [],
         "tenant_id": tenant_id,
         "rerank": rerank,
         "chat_history": chat_history,
@@ -853,14 +984,20 @@ def stream_rag_pipeline(
     """
     import time
 
-    # 0. Query normalization and coreference resolution
+    # 0. Query normalization, coreference resolution, and gated multi-query decomposition
     t_norm_start = time.perf_counter()
     search_query = normalize_search_query(question, chat_history=chat_history)
+    sub_queries = decompose_query(search_query)
     norm_ms = max(0, int((time.perf_counter() - t_norm_start) * 1000))
 
-    # 1. Retrieve candidates via hybrid search
+    # 1. Retrieve candidates via hybrid search (single or multi-query)
     t_ret_start = time.perf_counter()
-    retrieve_res = retrieve_node({"tenant_id": tenant_id, "question": question, "search_query": search_query})
+    retrieve_res = retrieve_node({
+        "tenant_id": tenant_id,
+        "question": question,
+        "search_query": search_query,
+        "sub_queries": sub_queries,
+    })
     docs = retrieve_res.get("retrieved_docs", [])
     retrieval_ms = max(1, int((time.perf_counter() - t_ret_start) * 1000))
 
@@ -870,6 +1007,7 @@ def stream_rag_pipeline(
         "tenant_id": tenant_id,
         "question": question,
         "search_query": search_query,
+        "sub_queries": sub_queries,
         "rerank": rerank,
         "retrieved_docs": docs,
     })
