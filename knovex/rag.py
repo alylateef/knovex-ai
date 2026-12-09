@@ -237,7 +237,7 @@ def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str
         _NORMALIZATION_CACHE.move_to_end(clean_q)
         return _NORMALIZATION_CACHE[clean_q]
 
-    llm = get_chat_llm(max_tokens=256)
+    llm = get_chat_llm(max_tokens=512, reasoning_effort="low")
     if llm is None:
         return clean_q
 
@@ -341,7 +341,7 @@ def decompose_query(query: str) -> List[str]:
         _DECOMPOSITION_CACHE.move_to_end(clean_q)
         return list(_DECOMPOSITION_CACHE[clean_q])
 
-    llm = get_chat_llm(max_tokens=256)
+    llm = get_chat_llm(max_tokens=512, reasoning_effort="low")
     if llm is None:
         return [clean_q]
 
@@ -760,8 +760,8 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
     return []
 
 
-def get_chat_llm(max_tokens: Optional[int] = None):
-    """Initializes the configured LLM instance (Groq or xAI) with model-aware token limits."""
+def get_chat_llm(max_tokens: Optional[int] = None, reasoning_effort: Optional[str] = None):
+    """Initializes the configured LLM instance (Groq or xAI) with model-aware token & reasoning limits."""
     model_name = settings.GROQ_MODEL
     is_qwen = "qwen" in model_name.lower()
     is_gpt_oss = "gpt-oss" in model_name.lower()
@@ -782,9 +782,10 @@ def get_chat_llm(max_tokens: Optional[int] = None):
                 "temperature": settings.GROK_TEMPERATURE,
                 "max_tokens": resolved_max,
             }
-            # Reasoning models count hidden thinking tokens against max_tokens; keep effort low for crisp RAG output.
+            # Answer generation uses 'medium' reasoning for logical accuracy on policy conditions;
+            # helper calls (normalization/decomposition) pass 'low' for speed.
             if is_gpt_oss:
-                groq_kwargs["reasoning_effort"] = "low"
+                groq_kwargs["reasoning_effort"] = reasoning_effort or "medium"
             return ChatGroq(**groq_kwargs)
         except Exception as e:
             logger.error(f"Failed to initialize ChatGroq: {e}")
@@ -914,7 +915,7 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
                         time.sleep(2.0)
                     compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(query, compact_ctx, history)
-                    retry_llm = get_chat_llm(max_tokens=600) or llm
+                    retry_llm = get_chat_llm(max_tokens=600, reasoning_effort="low") or llm
                     response = retry_llm.invoke([
                         SystemMessage(content=SYSTEM_PROMPT),
                         HumanMessage(content=retry_prompt),
@@ -1149,7 +1150,7 @@ def stream_rag_pipeline(
                         time.sleep(2.0)
                     compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
                     retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
-                    retry_llm = get_chat_llm(max_tokens=600) or llm
+                    retry_llm = get_chat_llm(max_tokens=600, reasoning_effort="low") or llm
                     for chunk in retry_llm.stream(
                         [
                             SystemMessage(content=SYSTEM_PROMPT),
