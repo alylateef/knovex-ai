@@ -125,20 +125,46 @@ def get_vector_store():
 # Cross-Lingual Query Normalization (Roman Urdu / Hindi -> English)
 # ---------------------------------------------------------
 
-_ROMAN_URDU_MARKERS = {
-    "agar", "kya", "kyun", "kyu", "kaise", "kese", "kis", "kisko", "kise", "kab",
-    "kahan", "kitna", "kitni", "kitne", "bina", "baghair", "nahi", "nhi", "na",
-    "hota", "hoti", "hote", "hoga", "hogi", "hoge", "hai", "hain", "hoon", "hun",
-    "kar", "kare", "karein", "karna", "karni", "karne", "raha", "rahi", "rahe",
-    "aaye", "aata", "aati", "aate", "gaya", "gayi", "gaye", "wale", "wali", "wala",
-    "batao", "bataiye", "bata", "mujhe", "mujh", "apna", "apni", "apne", "unhe",
-    "unka", "unki", "unke", "iska", "iski", "iske", "inhe", "inka", "inki", "inke",
+# Unambiguous single-word triggers (never valid English words or common acronyms)
+_STRONG_ROMAN_URDU_TRIGGERS = frozenset({
+    # Question & intent words
+    "kya", "kyun", "kyu", "kyunki", "kyunke", "kyunkay", "kaise", "kese", "kaisa", "kaisi",
+    "kahan", "kidhar", "kitna", "kitni", "kitne", "kab", "kaun", "konsa", "konsi", "konse",
+    "kaunsa", "kaunsi", "kaunse", "kis", "kisko", "kise", "kiska", "kiski", "kiske", "kinko",
+    # Explanations & action verbs
+    "batao", "btao", "bta", "bataiye", "batayen", "bataen", "samjhao", "samjha", "samjho",
+    "dikhao", "dikha", "poochho", "pucho", "puchna", "dekho", "dekhna", "karna", "karni",
+    "karne", "krna", "krni", "krne", "kro", "karo", "karein", "karen", "karta", "karti", "karte",
+    # Negations, auxiliaries & modals
+    "nahi", "nhi", "naheen", "hota", "hoti", "hote", "hoga", "hogi", "hoge", "honge",
+    "hain", "hai", "hoon", "hun", "hy", "thi", "thay", "chahiye", "chaiye", "chahye",
+    "sakta", "sakti", "sakte", "skta", "skti", "skte", "milega", "milegi", "milta", "milti",
+    "milte", "jaaye", "jaye", "jaata", "jaati", "jaate", "jata", "jati", "jate",
+    # Pronouns, connectors & common Urdu nouns/adverbs
+    "mujhe", "mujhy", "mujhko", "mujh", "humko", "humein", "humen", "tumhe", "tumhen",
+    "unhe", "unhen", "inhe", "inhen", "apna", "apni", "apne", "hamara", "hamari", "hamare",
+    "hmara", "hmari", "hmare", "tumhara", "tumhari", "iska", "iski", "iske", "uska", "uski",
+    "uske", "unka", "unki", "unke", "inka", "inki", "inke", "jiska", "jiski", "jiske",
+    "baare", "baray", "baaray", "pehle", "pehlay", "baghair", "bina", "ilawa", "alawa",
+    "agar", "lekin", "magar", "matlab", "mtlb", "zyada", "zayada", "bohot", "bahut",
+    "bilkul", "shayad", "shayed", "zaroor", "zaroori", "zaroorat", "zarorat", "wajah", "waja",
+    "masla", "maslay", "sawal", "sawalat", "jawab", "maloom", "maloomat", "pta", "waqt",
+    "tareeqa", "tarika", "tareeka", "hisab", "hisaab", "cheez", "cheezain", "cheezein",
+    "waghera", "wagera", "waghaira",
+})
+
+# Short/shorthand markers that require 2+ matches in a query to avoid English collisions
+_MULTI_WORD_URDU_MARKERS = frozenset({
     "mein", "main", "aur", "ya", "par", "pe", "se", "ko", "ka", "ki", "ke", "bhi",
-    "toh", "to", "yeh", "ye", "woh", "wo", "sab", "kuch", "bohot", "bahut", "sirf",
-    "paas", "baad", "pehle", "chahiye", "sakte", "sakti", "sakta", "kuchh",
-    # Common shorthand spellings used in chat/Roman Urdu typing
-    "btao", "bta", "kro", "krna", "kru", "hy", "ni",
-}
+    "toh", "yeh", "ye", "woh", "wo", "sab", "kuch", "kuchh", "sirf", "paas", "baad",
+    "na", "ni", "hn", "haan", "han", "kru", "karu", "karun", "kar", "kare",
+    "raha", "rahi", "rahe", "rha", "rhi", "rhe", "aaye", "aata", "aati", "aate",
+    "gaya", "gayi", "gaye", "wale", "wali", "wala", "walay", "liye", "lye", "liyay",
+    "saath", "sath", "jab", "tab", "tak", "tk", "phir", "phr", "abhi", "kam", "kon",
+    "ho", "hon", "pata", "andar", "bahar", "upar", "neeche", "nichay",
+})
+
+_ROMAN_URDU_MARKERS = _STRONG_ROMAN_URDU_TRIGGERS | _MULTI_WORD_URDU_MARKERS
 
 # Bounded LRU cache for cross-lingual query normalization (caps memory at ~4096 entries).
 _NORMALIZATION_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -158,19 +184,12 @@ def is_non_english_query(query: str) -> bool:
         return True
 
     # 2. Tokenize into words
-    import re
     tokens = [w.lower() for w in re.findall(r"\b[a-zA-Z]+\b", query)]
     if not tokens:
         return False
 
     # 3. Strong single-word triggers that are never English words
-    strong_triggers = {
-        "kya", "kyun", "kyu", "kaise", "bina", "baghair", "nahi", "nhi",
-        "hota", "hoga", "hogi", "hain", "karna", "batao", "bataiye", "chahiye",
-        # Common Roman Urdu shorthand spellings (typos in formal sense but standard in chat)
-        "btao", "bta", "hy",
-    }
-    if any(t in strong_triggers for t in tokens):
+    if any(t in _STRONG_ROMAN_URDU_TRIGGERS for t in tokens):
         return True
 
     # 4. Multi-marker check: 2 or more Roman Urdu stop words
