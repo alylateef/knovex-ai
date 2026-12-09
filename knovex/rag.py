@@ -197,10 +197,19 @@ def is_non_english_query(query: str) -> bool:
     return matches >= 2
 
 
-_FOLLOWUP_PRONOUNS = {
-    "it", "its", "they", "them", "their", "this", "that", "these", "those",
-    "he", "she", "him", "her", "yeh", "ye", "woh", "wo", "unka", "unki", "iska", "iski",
-}
+_FOLLOWUP_PRONOUNS = frozenset({
+    # English reference pronouns
+    "it", "its", "they", "them", "their", "theirs", "this", "that", "these", "those",
+    "he", "him", "his", "she", "her", "hers",
+    # Roman Urdu reference pronouns
+    "yeh", "ye", "yehi", "woh", "wo", "wohi",
+    "iska", "iski", "iske", "isko", "ismein", "ispe", "ispar",
+    "uska", "uski", "uske", "usko", "usmein", "uspe", "uspar",
+    "unka", "unki", "unke", "unko", "unhe", "unhein",
+    "inka", "inki", "inke", "inko", "inhe", "inhein",
+})
+
+_MAX_FOLLOWUP_WORDS = 8
 
 
 def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str]]] = None) -> str:
@@ -214,12 +223,17 @@ def normalize_search_query(query: str, chat_history: Optional[List[Dict[str, str
     if not clean_q:
         return clean_q
 
-    # Coreference resolution: if query contains pronouns ("it", "they", "this", "yeh") or is very short,
-    # enrich it with the prior turn's topic from chat_history so retrieval finds the correct subject
-    import re
-    tokens = set(re.findall(r"\b[a-zA-Z]+\b", clean_q.lower()))
-    has_pronoun = bool(tokens & _FOLLOWUP_PRONOUNS) or len(tokens) <= 3
-    if has_pronoun and chat_history:
+    # Coreference resolution: only enrich short follow-up queries (<= 8 words, non-summary)
+    # that contain reference pronouns or are brief fragments (<= 3 words).
+    # Long self-contained questions (e.g. "...how long is it?") are never polluted by prior turns.
+    tokens = re.findall(r"\b[a-zA-Z]+\b", clean_q.lower())
+    token_set = set(tokens)
+    is_short_followup = (
+        len(tokens) <= _MAX_FOLLOWUP_WORDS
+        and not _is_summary_query(clean_q)
+        and (bool(token_set & _FOLLOWUP_PRONOUNS) or len(tokens) <= 3)
+    )
+    if is_short_followup and chat_history:
         prior_user_qs = [
             m.get("content", "").strip()
             for m in chat_history
