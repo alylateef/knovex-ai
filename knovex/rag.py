@@ -525,7 +525,7 @@ def retrieve_node(state: RAGState) -> Dict[str, Any]:
     per_query_k = (
         settings.RETRIEVAL_CANDIDATE_LIMIT
         if len(sub_queries) == 1
-        else max(8, settings.RETRIEVAL_CANDIDATE_LIMIT // len(sub_queries))
+        else max(15, settings.RETRIEVAL_CANDIDATE_LIMIT // len(sub_queries))
     )
 
     retriever = store.as_retriever(
