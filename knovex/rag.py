@@ -835,9 +835,16 @@ def extract_citations(answer: str, metadata_by_index: Dict[int, Dict[str, Any]])
     return []
 
 
-def get_chat_llm(max_tokens: Optional[int] = None, reasoning_effort: Optional[str] = None):
+_FALLBACK_GROQ_MODEL = "openai/gpt-oss-20b"
+
+
+def get_chat_llm(
+    max_tokens: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
+    model_override: Optional[str] = None,
+):
     """Initializes the configured LLM instance (Groq or xAI) with model-aware token & reasoning limits."""
-    model_name = settings.GROQ_MODEL
+    model_name = model_override or settings.GROQ_MODEL
     is_qwen = "qwen" in model_name.lower()
     is_gpt_oss = "gpt-oss" in model_name.lower()
 
@@ -877,6 +884,30 @@ def get_chat_llm(max_tokens: Optional[int] = None, reasoning_effort: Optional[st
         except Exception as e:
             logger.error(f"Failed to initialize ChatXAI: {e}")
     return None
+
+
+def _get_retry_llm_and_docs(err_str: str, docs: List[Document], default_llm: Any) -> Tuple[Any, List[Document], int]:
+    """
+    Selects the optimal recovery strategy on LLM errors:
+    - On 429/rate_limit when primary != fallback model: instant switch to _FALLBACK_GROQ_MODEL
+      (separate Groq TPM/RPM quota, no wasted sleep) with full docs.
+    - Otherwise (413 payload too large or already on fallback): brief backoff + compact top-2 docs.
+    """
+    is_rate_limit = "rate_limit" in err_str or "429" in err_str
+    if is_rate_limit and settings.GROQ_MODEL != _FALLBACK_GROQ_MODEL:
+        logger.info(f"Rate limit hit on {settings.GROQ_MODEL}; falling back to {_FALLBACK_GROQ_MODEL}")
+        fallback_llm = get_chat_llm(
+            max_tokens=1024,
+            reasoning_effort="low",
+            model_override=_FALLBACK_GROQ_MODEL,
+        )
+        if fallback_llm is not None:
+            return fallback_llm, docs, 10000
+
+    if is_rate_limit:
+        time.sleep(2.0)
+    compact_llm = get_chat_llm(max_tokens=600, reasoning_effort="low") or default_llm
+    return compact_llm, docs[:2], 3500
 
 
 MIN_EVIDENCE_CHARS = 30
@@ -983,14 +1014,12 @@ def generate_answer_node(state: RAGState) -> Dict[str, Any]:
         except Exception as e:
             err_str = str(e).lower()
             logger.warning(f"LLM API invocation error: {e}")
-            # Self-healing retry on 413 / rate limit: brief backoff + reduce context to top 2 chunks and retry
-            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(docs) > 1:
+            # Self-healing retry on 413 / rate limit: instant fallback model on 429, or compact top-2 retry
+            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(docs) > 0:
                 try:
-                    if "rate_limit" in err_str or "429" in err_str:
-                        time.sleep(2.0)
-                    compact_ctx, compact_meta = format_context(docs[:2], max_chars=3500)
+                    retry_llm, retry_docs, retry_chars = _get_retry_llm_and_docs(err_str, docs, llm)
+                    compact_ctx, compact_meta = format_context(retry_docs, max_chars=retry_chars)
                     retry_prompt = _build_user_prompt(query, compact_ctx, history)
-                    retry_llm = get_chat_llm(max_tokens=600, reasoning_effort="low") or llm
                     response = retry_llm.invoke([
                         SystemMessage(content=SYSTEM_PROMPT),
                         HumanMessage(content=retry_prompt),
@@ -1218,14 +1247,12 @@ def stream_rag_pipeline(
             logger.warning(f"LLM streaming error: {e}")
             retried = False
 
-            # Self-healing retry on 413 / rate limit: brief backoff + reduce context to top 2 chunks and retry
-            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(reranked_docs) > 1:
+            # Self-healing retry on 413 / rate limit: instant fallback model on 429, or compact top-2 retry
+            if ("413" in err_str or "too large" in err_str or "rate_limit" in err_str or "429" in err_str) and len(reranked_docs) > 0:
                 try:
-                    if "rate_limit" in err_str or "429" in err_str:
-                        time.sleep(2.0)
-                    compact_ctx, _ = format_context(reranked_docs[:2], max_chars=3500)
+                    retry_llm, retry_docs, retry_chars = _get_retry_llm_and_docs(err_str, reranked_docs, llm)
+                    compact_ctx, _ = format_context(retry_docs, max_chars=retry_chars)
                     retry_prompt = _build_user_prompt(question, compact_ctx, chat_history)
-                    retry_llm = get_chat_llm(max_tokens=600, reasoning_effort="low") or llm
                     for chunk in retry_llm.stream(
                         [
                             SystemMessage(content=SYSTEM_PROMPT),
