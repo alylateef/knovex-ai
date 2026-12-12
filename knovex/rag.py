@@ -409,6 +409,52 @@ def _deduplicate_docs(docs: List[Document]) -> List[Document]:
     return unique
 
 
+def _interleave_and_dedup(per_query_lists: List[List[Document]]) -> List[Document]:
+    """
+    Round-robin interleave results from multiple sub-queries before deduplicating.
+    Prevents a single dominant sub-query from filling all top-k slots when rerank=False,
+    and tags each chunk with its originating _sub_query_idx for fair rerank coverage.
+    """
+    interleaved: List[Document] = []
+    max_len = max((len(lst) for lst in per_query_lists), default=0)
+    for rank in range(max_len):
+        for sq_idx, q_docs in enumerate(per_query_lists):
+            if rank < len(q_docs):
+                doc = q_docs[rank]
+                doc.metadata.setdefault("_sub_query_idx", sq_idx)
+                interleaved.append(doc)
+    return _deduplicate_docs(interleaved)
+
+
+def _select_with_subquery_coverage(ranked_docs: List[Document], top_k: int) -> List[Document]:
+    """
+    Select top_k chunks while guaranteeing at least 1 top-ranked chunk per sub-query
+    so minority sub-topics (e.g. delivery fee) are never starved out by dominant ones.
+    """
+    selected: List[Document] = []
+    selected_ids = set()
+    covered_sqs = set()
+
+    # Pass 1: Lock the highest-ranked chunk for each distinct sub-query
+    for doc in ranked_docs:
+        sq_idx = doc.metadata.get("_sub_query_idx")
+        if sq_idx is not None and sq_idx not in covered_sqs:
+            covered_sqs.add(sq_idx)
+            selected.append(doc)
+            selected_ids.add(id(doc))
+            if len(selected) >= top_k:
+                return selected
+
+    # Pass 2: Fill remaining slots by overall rank order
+    for doc in ranked_docs:
+        if id(doc) not in selected_ids:
+            selected.append(doc)
+            selected_ids.add(id(doc))
+            if len(selected) >= top_k:
+                break
+    return selected
+
+
 # ---------------------------------------------------------
 # LangGraph Workflow State & Nodes
 # ---------------------------------------------------------
@@ -481,14 +527,18 @@ def retrieve_node(state: RAGState) -> Dict[str, Any]:
         }
     )
 
-    all_docs: List[Document] = []
+    per_query_lists: List[List[Document]] = []
     for sq in sub_queries:
         try:
-            all_docs.extend(retriever.invoke(sq))
+            per_query_lists.append(retriever.invoke(sq))
         except Exception as e:
             logger.error(f"Error during LangChain retrieval for sub-query '{sq}': {e}")
+            per_query_lists.append([])
 
-    docs = _deduplicate_docs(all_docs) if len(sub_queries) > 1 else all_docs
+    if len(per_query_lists) == 1:
+        docs = per_query_lists[0]
+    else:
+        docs = _interleave_and_dedup(per_query_lists)
     return {"retrieved_docs": docs}
 
 
@@ -498,7 +548,6 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
     Scores all retrieved candidates with the CrossEncoder for maximum semantic accuracy,
     selects top K chunks by relevance score, and sorts them in document order for coherent context flow.
     """
-    import time
     docs = state.get("retrieved_docs", [])
     if not docs:
         return {"reranked_docs": []}
@@ -545,7 +594,11 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
     # Take the top K highest-scoring chunks (allow up to 10 when multi-query decomposed so all sub-topics fit)
     is_decomposed = len(state.get("sub_queries") or []) > 1
     top_k = min(10, settings.RERANKER_TOP_K + 3) if is_decomposed else settings.RERANKER_TOP_K
-    selected_docs = top_docs[:top_k]
+    selected_docs = (
+        _select_with_subquery_coverage(top_docs, top_k)
+        if is_decomposed
+        else top_docs[:top_k]
+    )
 
     # Sort selected chunks in original document order for uninterrupted context reading
     selected_docs.sort(key=doc_order_key)
