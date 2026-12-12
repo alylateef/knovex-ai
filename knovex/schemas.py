@@ -130,7 +130,7 @@ class CitationItem(BaseModel):
 class ChatMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     conversation_id: Optional[str] = None
-    rerank: Optional[bool] = True
+    rerank: Optional[bool] = False
     temperature: Optional[float] = 0.1
 
 

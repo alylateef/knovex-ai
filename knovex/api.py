@@ -635,7 +635,7 @@ async def chat_query(
     rag_result = run_rag_pipeline(
         question=payload.message,
         tenant_id=current_user.tenant_id,
-        rerank=payload.rerank if payload.rerank is not None else True,
+        rerank=payload.rerank if payload.rerank is not None else False,
         chat_history=prior_chat_history,
     )
 
@@ -677,7 +677,7 @@ async def chat_query(
         evidence_status=evidence_status,
         citations=citation_items,
         retrieval_mode="hybrid_rrf",
-        reranked=payload.rerank if payload.rerank is not None else True,
+        reranked=payload.rerank if payload.rerank is not None else False,
     )
 
 
@@ -699,7 +699,7 @@ async def chat_stream(
 
     tenant_id = current_user.tenant_id
     question = payload.message
-    rerank = payload.rerank if payload.rerank is not None else True
+    rerank = payload.rerank if payload.rerank is not None else False
 
     async def event_generator():
         from knovex.database import get_sync_db_context

@@ -574,7 +574,7 @@ def rerank_node(state: RAGState) -> Dict[str, Any]:
         return {"reranked_docs": selected_docs}
 
     top_docs: List[Document] = []
-    if state.get("rerank", True):
+    if state.get("rerank", False):
         try:
             encoder = get_cross_encoder()
             # Cap scoring query to 400 chars (~90 tokens) to ensure CrossEncoder devotes
@@ -1065,7 +1065,7 @@ def get_rag_graph():
 def run_rag_pipeline(
     question: str,
     tenant_id: str,
-    rerank: bool = True,
+    rerank: bool = False,
     chat_history: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Synchronous/convenience wrapper to run the LangGraph RAG pipeline."""
@@ -1096,7 +1096,7 @@ def run_rag_pipeline(
 def stream_rag_pipeline(
     question: str,
     tenant_id: str,
-    rerank: bool = True,
+    rerank: bool = False,
     chat_history: Optional[List[Dict[str, str]]] = None,
 ):
     """

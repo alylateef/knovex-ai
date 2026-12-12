@@ -32,7 +32,7 @@ function getInitialTheme(): Theme {
 export const useUIStore = create<UIState>((set, get) => ({
   theme: getInitialTheme(),
   topK: 5,
-  mode: 'rerank',
+  mode: 'hybrid',
   inspectorOpen: false,
   sidebarOpen: false,
 
