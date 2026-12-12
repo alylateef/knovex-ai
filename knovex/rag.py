@@ -361,7 +361,9 @@ def decompose_query(query: str) -> List[str]:
 
     prompt = (
         "Break the user's multi-part question into 2 to 4 concise, independent English search phrases "
-        "(3 to 8 words each) for document retrieval.\n"
+        "(3 to 8 words each) for document lookup.\n"
+        "Only create sub-queries for distinct facts, rules, or entities to look up — never create "
+        "sub-queries for arithmetic, totals, or comparisons.\n"
         "Preserve exact terms, names, grades, and numbers.\n"
         "Return ONLY one search phrase per line, with no numbering, bullets, or quotes."
     )
@@ -426,26 +428,32 @@ def _interleave_and_dedup(per_query_lists: List[List[Document]]) -> List[Documen
     return _deduplicate_docs(interleaved)
 
 
-def _select_with_subquery_coverage(ranked_docs: List[Document], top_k: int) -> List[Document]:
+def _select_with_subquery_coverage(
+    ranked_docs: List[Document],
+    top_k: int,
+    min_per_subquery: int = 2,
+) -> List[Document]:
     """
-    Select top_k chunks while guaranteeing at least 1 top-ranked chunk per sub-query
-    so minority sub-topics (e.g. delivery fee) are never starved out by dominant ones.
+    Select top_k chunks in round-robin passes (up to min_per_subquery per sub-query)
+    before filling remaining slots by overall rank, so minority sub-topics retain
+    both their primary match and any supporting/conditional follow-up chunk.
     """
     selected: List[Document] = []
     selected_ids = set()
-    covered_sqs = set()
 
-    # Pass 1: Lock the highest-ranked chunk for each distinct sub-query
-    for doc in ranked_docs:
-        sq_idx = doc.metadata.get("_sub_query_idx")
-        if sq_idx is not None and sq_idx not in covered_sqs:
-            covered_sqs.add(sq_idx)
-            selected.append(doc)
-            selected_ids.add(id(doc))
-            if len(selected) >= top_k:
-                return selected
+    # Round-robin passes: Round 1 locks #1 per sub-query, Round 2 locks #2 per sub-query
+    for _ in range(min_per_subquery):
+        covered_this_round = set()
+        for doc in ranked_docs:
+            sq_idx = doc.metadata.get("_sub_query_idx")
+            if sq_idx is not None and sq_idx not in covered_this_round and id(doc) not in selected_ids:
+                covered_this_round.add(sq_idx)
+                selected.append(doc)
+                selected_ids.add(id(doc))
+                if len(selected) >= top_k:
+                    return selected
 
-    # Pass 2: Fill remaining slots by overall rank order
+    # Final pass: Fill remaining slots by overall rank order
     for doc in ranked_docs:
         if id(doc) not in selected_ids:
             selected.append(doc)
