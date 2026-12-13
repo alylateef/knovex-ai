@@ -1,248 +1,246 @@
-# Knovex AI : Enterprise Multi-Tenant RAG Document Chatbot
+# Knovex AI — Multi-Tenant RAG Document Q&A Platform
 
-> **AI Engineering Project** : Production-grade RAG with Grok (xAI), Qdrant Hybrid Search, LangGraph, CrossEncoder Reranking and multi-tenant isolation.
+> Production-oriented multi-tenant RAG application built with **FastAPI**, **LangGraph**, **Qdrant Hybrid Search (Dense + BM25)**, **Groq (`openai/gpt-oss-120b`)**, **PostgreSQL**, **Redis**, and **React + TypeScript**.
 
 ---
 
-## Architecture
+## System Architecture
 
-```
-User (Browser)
-    │
-    ▼
-FastAPI (Auth, Documents, Chat)
-    │           │              │
-    ▼           ▼              ▼
-PostgreSQL   Qdrant        Redis
-(Users,      (Dense        (JWT Revocation,
- Docs,        + BM25        Rate Limiting,
- Chunks,      Hybrid        Celery Broker)
- Messages)    Vectors
-              + RRF)
-    │
-    ▼
-LangGraph RAG Pipeline
-  retrieve → rerank → assess_evidence → generate_answer | decline
-    │            │
-Qdrant Hybrid  CrossEncoder (ms-marco-MiniLM-L-6-v2)
-   (RRF)
-    │
-    ▼
-Grok (ChatXAI / grok-2-latest)
+```mermaid
+flowchart TB
+    subgraph Client["Client & Edge"]
+        UI["React + TypeScript SPA (Vite + Zustand)"]
+        NGX["Nginx Reverse Proxy (TLS 1.3, HTTP/2, Unbuffered SSE)"]
+    end
+
+    subgraph Backend["FastAPI Application Server (Uvicorn)"]
+        API["REST & SSE API (/api/v1)"]
+        AUTH["JWT Auth & Tenant RBAC"]
+        ING["Background Ingestion (FastAPI BackgroundTasks)"]
+        RAG["RAG Pipeline (LangGraph + Streaming)"]
+    end
+
+    subgraph Data["Data & Vector Storage"]
+        PG[("PostgreSQL 16 (Users, Tenants, Docs, Chats)")]
+        RD[("Redis 7 (Rate Limiter & Token Revocation)")]
+        QD[("Qdrant (Shared Collection + tenant_id Index)")]
+        FS["Local Volume (./data/uploads)"]
+    end
+
+    subgraph AI["Models & Observability"]
+        EMB["Local CPU Models (all-MiniLM-L6-v2 + BM25 + CrossEncoder)"]
+        LLM["Groq Primary (gpt-oss-120b) + 429 Fallback (gpt-oss-20b)"]
+        LS["LangSmith Tracing (Per-Tenant Context)"]
+    end
+
+    UI --> NGX --> API
+    API --> AUTH
+    AUTH --> PG
+    AUTH --> RD
+    API --> ING
+    API --> RAG
+    ING --> FS
+    ING --> EMB
+    ING --> QD
+    ING --> PG
+    RAG --> EMB
+    RAG --> QD
+    RAG --> LLM
+    RAG --> LS
+    RAG --> PG
 ```
 
-### Key Design Decisions
-- **Hybrid Retrieval**: Dense (`all-MiniLM-L6-v2`, 384-dim Cosine) + Sparse (`Qdrant/bm25` via FastEmbed) fused with native Qdrant RRF
-- **Tenant Isolation**: Every DB query and Qdrant search is filtered by `tenant_id` server-side only, never trusted from client
-- **Grounded Generation**: Grok is given ONLY retrieved chunks as context. Declines to answer when evidence is insufficient
-- **Async Ingestion**: Celery + Redis; idempotent with UUID5 point IDs; retries with backoff; status tracked in PostgreSQL
+---
+
+## RAG Query Pipeline
+
+```mermaid
+flowchart LR
+    Q["User Query + History"] --> NORM["Query Normalization (Short Follow-ups <= 8 Words)"]
+    NORM --> COMP{"Complex / Multi-Part?"}
+    COMP -->|"Yes"| DEC["Lookup Sub-Query Decomposition"]
+    COMP -->|"No"| RET["Qdrant Hybrid Search (Dense + BM25 + RRF)"]
+    DEC --> RET
+    RET -->|"Strict tenant_id Filter"| COV["Round-Robin Interleave & Coverage"]
+    COV --> RER{"Rerank Opt-In?"}
+    RER -->|"Default: Hybrid Only"| GATE["Evidence & Summary Gate"]
+    RER -->|"Hybrid + Rerank"| CE["CrossEncoder (ms-marco-MiniLM-L-6-v2)"] --> GATE
+    GATE -->|"Insufficient"| DECLINE["Grounded Decline"]
+    GATE -->|"Sufficient"| GEN["Groq gpt-oss-120b (Stream SSE)"]
+    GEN -->|"429 Rate Limit"| FB["Instant Fallback: gpt-oss-20b"]
+    GEN --> CIT["Normalized Citations [1], [2] + DB Save"]
+    FB --> CIT
+```
+
+---
+
+## Document Ingestion Pipeline
+
+```mermaid
+flowchart LR
+    UP["File Upload (.pdf, .docx, .csv, .txt, .md)"] --> VAL["MIME + Extension + 15MB + SHA-256 Dedup"]
+    VAL --> SAVE["Save to Tenant Upload Dir & Create DB Job"]
+    SAVE --> BG["Async BackgroundTask (asyncio.to_thread)"]
+    BG --> PARSE["Format-Aware Parser (Table Markdown & CSV Headers)"]
+    PARSE --> CHUNK["Recursive Chunking (800 chars / 200 overlap)"]
+    CHUNK --> VEC["Dense (all-MiniLM-L6-v2) + Sparse (Qdrant/bm25)"]
+    VEC --> UPS["Qdrant Upsert (UUID5 + tenant_id) & PG Status READY"]
+```
+
+---
+
+## Key Features & Engineering Decisions
+
+- **Strict Multi-Tenant Isolation:**
+  - Every Qdrant search uses a mandatory `KEYWORD`-indexed `metadata.tenant_id` payload filter with a fail-loud guard if `tenant_id` is empty.
+  - All conversation and document endpoints enforce server-side `tenant_id` and `user_id` ownership (`_get_owned_conversation`), preventing cross-tenant and intra-tenant IDOR.
+- **Format-Aware Document Parsing (`knovex/document_loader.py`):**
+  - **PDF:** PyMuPDF table detection converts tables into Markdown with bounding-box deduplication so tabular rows are not duplicated as plain text.
+  - **DOCX:** Preserves headings and surrounding paragraph context alongside Markdown-formatted tables.
+  - **CSV:** Repeats column headers (`| col1 | col2 |`) on every chunk (`is_table=True`) so rows retain column meaning during retrieval.
+- **Hybrid Retrieval + Opt-In Reranking (`knovex/rag.py`):**
+  - Combines 384-dim dense embeddings (`sentence-transformers/all-MiniLM-L6-v2`) with sparse `Qdrant/bm25` via Qdrant native RRF.
+  - CrossEncoder reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`) is preloaded at startup and **opt-in per query** (`Hybrid` default for low latency, `Hybrid + Rerank` when precision boost is needed).
+  - Multi-part queries use heuristic-gated decomposition with 2-pass round-robin selection so secondary sub-topics are not starved.
+- **LLM Resilience & Grounding:**
+  - Uses Groq `openai/gpt-oss-120b` (`reasoning_effort="medium"`, `2048` max tokens) with instant fallback to `openai/gpt-oss-20b` on `429` rate limits, plus optional `XAI_API_KEY` (`grok-2-latest`) support.
+  - Normalizes citation markers (`[1]`, `[2]`) and declines gracefully when retrieved evidence is insufficient.
+- **Security & Observability:**
+  - `bcrypt` password hashing, `HS256` JWTs with Redis token revocation, Redis sliding-window rate limiting (`60 req/min`), and per-tenant LangSmith tracing (`knovex/observability.py`).
+
+---
+
+## Engineering Trade-offs & Scaling Path
+
+- **Shared Qdrant Collection vs. Per-Tenant Index:** Uses a single `knovex_documents` collection with a `KEYWORD`-indexed `metadata.tenant_id` filter instead of per-tenant Qdrant collections, avoiding per-tenant HNSW memory overhead on self-hosted Qdrant while keeping query isolation strict server-side.
+- **Current Scale Profile:** Designed cleanly for single-node Docker Compose deployment (tens of concurrent users / hundreds of workspaces).
+- **Scaling to 1k–10k+ Users:**
+  1. Move `./data/uploads` to **S3 / R2** with presigned upload URLs to make backend containers stateless.
+  2. Offload `BackgroundTasks` ingestion to a dedicated **ARQ / Celery** worker pool backed by Redis/SQS.
+  3. Extract CPU embedding/reranking into a dedicated inference service (e.g., HuggingFace TEI) and scale stateless FastAPI workers behind the load balancer.
+  4. Serve `frontend/dist` directly from Nginx/CDN instead of proxying static assets through FastAPI.
 
 ---
 
 ## Project Structure
 
-```
-D:\knovex-ai\
+```text
+knovex-ai/
 ├── knovex/
-│   ├── __init__.py
-│   ├── config.py          # Pydantic Settings v2 — all configuration
-│   ├── database.py        # SQLAlchemy 2 async + sync engines
-│   ├── models.py          # ORM models (Tenant, User, Document, Conversation, Message…)
-│   ├── schemas.py         # Pydantic v2 request/response schemas
-│   ├── security.py        # JWT, bcrypt hashing, Redis revocation, rate limiting
-│   ├── storage.py         # File upload with path-traversal protection
-│   ├── document_loader.py # pypdf + RecursiveCharacterTextSplitter → LangChain Documents
-│   ├── rag.py             # Vector store, embeddings, CrossEncoder, LangGraph workflow
-│   ├── tasks.py           # Celery ingestion task (async, idempotent, retryable)
-│   ├── api.py             # All FastAPI endpoints (auth, documents, chat, health)
-│   ├── main.py            # FastAPI app entry point + lifespan
-│   └── static/            # Vanilla HTML/CSS/JS frontend
-│       ├── index.html
-│       ├── styles.css
-│       └── app.js
-├── alembic/               # Database migrations
-│   ├── env.py
-│   ├── script.py.mako
-│   └── versions/
-│       └── 001_initial_schema.py
-├── evaluation/
-│   ├── metrics.py             # Recall@K, MRR, keyword coverage, citation accuracy
-│   ├── run_evaluation.py      # Automated benchmark (hybrid vs hybrid+rerank)
-│   ├── synthetic_eval_data.json
-│   └── starter_corpus/        # Sample TXT documents for evaluation
-│       ├── knovex_architecture_spec.txt
-│       └── enterprise_security_policy.txt
-├── tests/
-│   ├── conftest.py            # Fixtures: in-memory SQLite, test client, tenant fixtures
-│   ├── test_auth.py           # JWT, password hashing
-│   ├── test_document_loader.py # Chunking, metadata, empty file handling
-│   ├── test_vector_store.py   # Tenant isolation, CrossEncoder scoring
-│   ├── test_graph.py          # LangGraph nodes, citation accuracy
-│   └── test_api.py            # Auth, document upload, tenant isolation (API level)
-├── requirements.txt
-├── pyproject.toml
-├── alembic.ini
-├── Dockerfile
-├── docker-compose.yml
-├── .env.example
-└── .gitignore
+│   ├── api.py              # FastAPI endpoints (auth, documents, streaming chat, health)
+│   ├── config.py           # Pydantic Settings v2 configuration & production guards
+│   ├── database.py         # SQLAlchemy 2 async (asyncpg) + sync (psycopg) engines
+│   ├── document_loader.py  # Table-aware PDF, DOCX, CSV, TXT, MD parsing & chunking
+│   ├── main.py             # FastAPI app entry point, lifespan model preload & SPA serving
+│   ├── models.py           # ORM models (Tenant, User, Document, DocumentChunk, Conversation, Message)
+│   ├── observability.py    # LangSmith per-tenant tracing context
+│   ├── rag.py              # Qdrant hybrid search, query routing, LangGraph & SSE streaming
+│   ├── schemas.py          # Pydantic v2 request/response schemas
+│   ├── security.py         # JWT auth, bcrypt hashing, Redis revocation & rate limiting
+│   ├── storage.py          # Sanitized tenant-scoped file storage & SHA-256 deduplication
+│   └── tasks.py            # Async background document ingestion pipeline
+├── frontend/               # React + TypeScript + Vite + Tailwind + Zustand UI
+├── nginx/                  # Production Nginx reverse proxy config (TLS, gzip, SSE)
+├── alembic/                # PostgreSQL schema migrations
+├── evaluation/             # Retrieval & RAGAS evaluation scripts and datasets
+├── tests/                  # Pytest unit & integration tests
+├── Dockerfile              # Multi-stage build (Node 20 frontend -> Python 3.12 CPU backend)
+├── docker-compose.yml      # Full 5-service stack (postgres, redis, qdrant, backend, nginx)
+├── .env.example            # Environment variable template
+└── requirements.txt        # Python dependencies
 ```
 
 ---
 
-## Quick Start (Windows PowerShell)
+## Quick Start (Local Development — Windows PowerShell)
 
 ### Prerequisites
 - Python 3.11+
-- Docker Desktop (for Postgres, Redis, Qdrant)
-- Git
+- Node.js 20+ (for building/running the React frontend)
+- Docker Desktop (for PostgreSQL, Redis, and Qdrant)
 
-### 1 — Clone & Set Up Environment
+### 1. Environment Setup
 
 ```powershell
-# Go to project directory
 cd D:\knovex-ai
-
-# Activate virtual environment
 .\.venv\Scripts\Activate.ps1
-
-# Install dependencies (already done if you ran setup)
 pip install -r requirements.txt
-pip install greenlet email-validator
 ```
 
-### 2 — Configure Environment
+Copy `.env.example` to `.env` and set your keys (`GROQ_API_KEY`, `SECRET_KEY`, database URLs):
 
 ```powershell
-# Copy example config
 Copy-Item .env.example .env
-
-# Edit .env and fill in required values:
-# XAI_API_KEY=xai-your-real-key-here     ← Required for live Grok responses
-# DATABASE_URL and DATABASE_SYNC_URL      ← Change password if needed
 ```
 
-### 3 — Start Infrastructure (Docker)
+### 2. Start Infrastructure (PostgreSQL, Redis, Qdrant)
 
 ```powershell
-# Start PostgreSQL, Redis, Qdrant in background
 docker-compose up postgres redis qdrant -d
-
-# Wait ~10 seconds for services to become healthy
-Start-Sleep -Seconds 10
 ```
 
-### 4 — Run Database Migrations
+> Note: `docker-compose.yml` maps PostgreSQL on host port `5433` (`5433:5432`), Redis on `6379`, and Qdrant on `6333`/`6334`. Match `DATABASE_URL` / `DATABASE_SYNC_URL` in `.env` accordingly when running the backend on the host.
+
+### 3. Run Migrations & Build Frontend
 
 ```powershell
 .\.venv\Scripts\alembic.exe upgrade head
+
+cd frontend
+npm install
+npm run build
+cd ..
 ```
 
-### 5 — Start the API Server
+### 4. Start the Backend Server
 
 ```powershell
-.\.venv\Scripts\python.exe -m knovex.main
-# Runs at http://localhost:8000
-# Frontend: http://localhost:8000/
-# API Docs: http://localhost:8000/docs
+.\.venv\Scripts\python.exe -m uvicorn knovex.main:app --host 127.0.0.1 --port 8000
+# App & Frontend: http://127.0.0.1:8000
+# Swagger API Docs: http://127.0.0.1:8000/docs
 ```
-
-### 6 — Start the Celery Ingestion Worker (separate terminal)
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-.\.venv\Scripts\celery.exe -A knovex.tasks.celery_app worker --loglevel=info --concurrency=2
-```
-
----
-
-## Running Tests
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-
-# Run all tests
-.\.venv\Scripts\python.exe -m pytest tests -v
-
-# Run specific test file
-.\.venv\Scripts\python.exe -m pytest tests/test_auth.py -v
-.\.venv\Scripts\python.exe -m pytest tests/test_vector_store.py -v
-.\.venv\Scripts\python.exe -m pytest tests/test_graph.py -v
-```
-
-### What the Tests Verify
-
-| Test File | What it Tests |
-|-----------|--------------|
-| `test_auth.py` | bcrypt hashing, JWT create/decode, invalid token rejection |
-| `test_document_loader.py` | TXT chunking, metadata per-chunk, empty file handling |
-| `test_vector_store.py` | Tenant isolation in Qdrant (in-memory), CrossEncoder score ordering |
-| `test_graph.py` | LangGraph nodes (sufficient/insufficient evidence), citation accuracy |
-| `test_api.py` | Register/login, document upload, tenant isolation at API level, chat flow |
-
-> `test_vector_store.py::test_tenant_isolation_filter` downloads `all-MiniLM-L6-v2` and `Qdrant/bm25` from HuggingFace on first run — takes ~2 min. Models are cached afterwards.
-
----
-
-## Running the Evaluation Benchmark
-
-```powershell
-# Run retrieval comparison: Hybrid RRF vs Hybrid + CrossEncoder Reranking
-# Requires: Qdrant running
-.\.venv\Scripts\python.exe -m evaluation.run_evaluation
-```
-
-> Synthetic dataset — **not human-verified ground truth**. Used only to compare retrieval modes.
 
 ---
 
 ## Full Docker Deployment
 
 ```powershell
-# Start all services including the API and Celery worker
-$env:XAI_API_KEY = "xai-your-key-here"
 docker-compose up --build -d
 ```
 
+This builds the frontend and backend in a single multi-stage image (`Dockerfile`), runs `alembic upgrade head`, and starts `postgres`, `redis`, `qdrant`, `backend`, and `nginx`.
+
 ---
 
-## API Reference
+## API Reference (`/api/v1`)
 
 | Method | Endpoint | Auth | Description |
-|--------|----------|------|-------------|
-| `POST` | `/api/v1/auth/register` | — | Register org + admin user |
-| `POST` | `/api/v1/auth/login` | — | Login, get JWT token |
-| `POST` | `/api/v1/auth/logout` | ✓ | Revoke token in Redis |
-| `GET` | `/api/v1/auth/me` | ✓ | Current user info |
-| `POST` | `/api/v1/documents/upload` | ✓ | Upload PDF/TXT |
-| `GET` | `/api/v1/documents` | ✓ | List tenant documents |
-| `GET` | `/api/v1/documents/{id}/status` | ✓ | Ingestion job status |
-| `DELETE` | `/api/v1/documents/{id}` | ✓ | Delete doc from DB + Qdrant |
-| `POST` | `/api/v1/chat/query` | ✓ | RAG query with citations |
-| `GET` | `/api/v1/chat/conversations` | ✓ | List conversations |
-| `GET` | `/api/v1/chat/conversations/{id}` | ✓ | Conversation history |
-| `GET` | `/api/v1/health` | — | Health check |
+|---|---|---|---|
+| `POST` | `/api/v1/auth/register` | No | Register organization (tenant) + admin user |
+| `POST` | `/api/v1/auth/join` | No | Join an existing tenant workspace |
+| `POST` | `/api/v1/auth/login` | No | Authenticate and receive JWT token |
+| `POST` | `/api/v1/auth/logout` | Yes | Revoke JWT token in Redis |
+| `GET` | `/api/v1/auth/me` | Yes | Get current authenticated user info |
+| `POST` | `/api/v1/documents/upload` | Yes | Upload `.pdf`, `.docx`, `.csv`, `.txt`, or `.md` (max 15 MB) |
+| `GET` | `/api/v1/documents` | Yes | List documents for current tenant |
+| `GET` | `/api/v1/documents/{document_id}/status` | Yes | Check background ingestion job status |
+| `DELETE` | `/api/v1/documents/{document_id}` | Yes | Delete document from PostgreSQL, Qdrant, and disk |
+| `POST` | `/api/v1/chat/query` | Yes | Synchronous RAG query with citations |
+| `POST` | `/api/v1/chat/stream` | Yes | Streaming SSE RAG query with citations |
+| `GET` | `/api/v1/chat/conversations` | Yes | List user conversations in current tenant |
+| `GET` | `/api/v1/chat/conversations/{conversation_id}` | Yes | Get conversation messages and citations |
+| `PATCH` | `/api/v1/chat/conversations/{conversation_id}` | Yes | Rename conversation |
+| `DELETE` | `/api/v1/chat/conversations/{conversation_id}` | Yes | Delete conversation |
+| `GET` | `/api/v1/health` | No | Service health check |
 
 ---
 
-## What Requires Manual Setup
+## Running Tests & Evaluation
 
-| Requirement | Status | Action Needed |
-|------------|--------|---------------|
-| `XAI_API_KEY` |  Required for live Grok | Get from [x.ai](https://x.ai/) and add to `.env` |
-| PostgreSQL | Must be running | `docker-compose up postgres -d` |
-| Redis |  Must be running | `docker-compose up redis -d` |
-| Qdrant |  Must be running | `docker-compose up qdrant -d` |
-| `HF_TOKEN` | Optional | Set to avoid HuggingFace rate limits on first model download |
-| Docker Desktop |  Required | Must be running for docker-compose commands |
+```powershell
+# Run pytest suite
+.\.venv\Scripts\python.exe -m pytest tests -v
 
-> When `XAI_API_KEY` is not configured, the API returns a mock answer that shows the retrieved context with a note to configure the key. All retrieval and reranking still works correctly.
-
----
-
-## Security Notes
-- Passwords are hashed with `bcrypt` (72-byte limit enforced)
-- JWT tokens use `HS256` with configurable secret key — change `SECRET_KEY` in `.env` before production
-- Tokens are revocable via Redis blocklist
-- File uploads are sanitized against path traversal, limited to 15MB, PDF/TXT only
-- Tenant isolation is enforced server-side on every DB query and Qdrant search
+# Run retrieval benchmark (requires Qdrant running)
+.\.venv\Scripts\python.exe -m evaluation.run_evaluation
+```
